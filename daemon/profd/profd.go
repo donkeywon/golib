@@ -71,6 +71,7 @@ func (p *profd) Init(ctx context.Context) error {
 		p.httpd.Handle(p.cfg.HTTPURLPrefix+"/debug/pprof/allocs", p.midSecure(pprof.Handler("allocs").ServeHTTP))
 		p.httpd.Handle(p.cfg.HTTPURLPrefix+"/debug/pprof/block", p.midSecure(pprof.Handler("block").ServeHTTP))
 		p.httpd.Handle(p.cfg.HTTPURLPrefix+"/debug/pprof/goroutine", p.midSecure(pprof.Handler("goroutine").ServeHTTP))
+		p.httpd.Handle(p.cfg.HTTPURLPrefix+"/debug/pprof/goroutineleak", p.midSecure(pprof.Handler("goroutineleak").ServeHTTP))
 		p.httpd.Handle(p.cfg.HTTPURLPrefix+"/debug/pprof/heap", p.midSecure(pprof.Handler("heap").ServeHTTP))
 		p.httpd.Handle(p.cfg.HTTPURLPrefix+"/debug/pprof/mutex", p.midSecure(pprof.Handler("mutex").ServeHTTP))
 		p.httpd.Handle(p.cfg.HTTPURLPrefix+"/debug/pprof/threadcreate", p.midSecure(pprof.Handler("threadcreate").ServeHTTP))

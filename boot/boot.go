@@ -119,9 +119,9 @@ func Get[D Daemon](typ DaemonType) D {
 	return dd
 }
 
-func Boot(opts ...Option) {
-	options, cfgMap := parseFlagsAndLoadCfg(opts...)
-	l := buildLogger(&options)
+func Boot(opt ...Option) {
+	opts, cfgMap := parseFlagsAndLoadCfg(opt...)
+	l := buildLogger(&opts)
 	l.Info().Str("version", buildinfo.Version).Str("build_time", buildinfo.BuildTime).Str("revision", buildinfo.Revision).Time("commit_time", buildinfo.CommitTime).Msg("init")
 
 	ctx, cancel := context.WithCancelCause(context.Background())
@@ -133,7 +133,7 @@ func Boot(opts ...Option) {
 	}()
 
 	var err error
-	err = createDaemons(ctx, cfgMap, &options, &l)
+	err = createDaemons(ctx, cfgMap, &opts, &l)
 	if err != nil {
 		if signaled, signal := isSignaled(ctx); signaled {
 			l.Info().Str("signal", signal.String()).Err(err).Msg("signaled")
@@ -151,7 +151,7 @@ func Boot(opts ...Option) {
 		l.Error().Err(err).Msg("init daemons failed")
 		os.Exit(1)
 	}
-	runDaemons(ctx, &options, &l)
+	runDaemons(ctx, &opts, &l)
 }
 
 func isSignaled(ctx context.Context) (bool, os.Signal) {
