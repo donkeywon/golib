@@ -165,7 +165,7 @@ func TestKeepLastWriterWrapOrder(t *testing.T) {
 
 func TestKeepLastWriterZeroNPanics(t *testing.T) {
 	// 契约：上限必须 > 0，否则 Write 会死循环（见 cmd.go 注释）
-	require.PanicsWithValue(t, "keepLastWriter requires at least one byte", func() { newKeepLastWriter(0) })
+	require.PanicsWithValue(t, "keepLastWriter: zero length", func() { newKeepLastWriter(0) })
 }
 
 func TestKeepLastWriterEmptyWrite(t *testing.T) {

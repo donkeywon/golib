@@ -15,6 +15,7 @@ const (
 	HeaderContentType       = "Content-Type"
 	HeaderContentLength     = "Content-Length"
 	HeaderAcceptRanges      = "Accept-Ranges"
+	HeaderETag              = "ETag"
 	HeaderAuthorization     = "Authorization"
 	HeaderDate              = "Date"
 	HeaderContentEncoding   = "Content-Encoding"

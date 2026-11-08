@@ -36,7 +36,7 @@ type MultiPartWriter struct {
 	parallelUploadPartReqCh chan *uploadPartReq
 	bufCh                   chan []byte
 	parallelResult          []uploadPartResult
-	parallelErrs            loadOnceError
+	parallelErrs            errs.LoadOnceError
 	parallelWg              sync.WaitGroup
 	closeOnce               func() error
 	closeCh                 chan struct{}
@@ -153,7 +153,7 @@ func (w *MultiPartWriter) handleParallelResult(r uploadPartResult, workerID int)
 	defer w.mu.Unlock()
 
 	if r.err != nil {
-		w.parallelErrs.Store(errs.Wrapf(r.err, "upload worker %d failed", workerID))
+		w.parallelErrs.Add(errs.Wrapf(r.err, "upload worker %d failed", workerID))
 		return
 	}
 
@@ -415,49 +415,6 @@ func (w *MultiPartWriter) upload(url string, opts ...httpc.Option) error {
 	allOpts = append(allOpts, httpc.ReqOptionFunc(w.addAuth))
 
 	return httpc.PutTimeout(w.ctx, w.cfg.Timeout, url, allOpts...)
-}
-
-type loadOnceError struct {
-	mu     sync.Mutex
-	err    []error
-	loaded bool
-}
-
-func (e *loadOnceError) Has() bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return len(e.err) > 0
-}
-
-func (e *loadOnceError) LoadOnce() error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	if e.loaded {
-		return nil
-	}
-	if len(e.err) == 0 {
-		return nil
-	}
-	e.loaded = true
-	return errors.Join(e.err...)
-}
-
-func (e *loadOnceError) Load() error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	if len(e.err) == 0 {
-		return nil
-	}
-	e.loaded = true
-	return errors.Join(e.err...)
-}
-
-func (e *loadOnceError) Store(err error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.err = append(e.err, err)
 }
 
 type InitiateMultipartUploadResult struct {

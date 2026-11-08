@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/donkeywon/golib/errs"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -201,14 +203,14 @@ func TestAsyncWriter_ConcurrentCloseWrite(t *testing.T) {
 }
 
 func TestLoadOnceError_LoadedBranch(t *testing.T) {
-	e := &loadOnceError{}
+	e := &errs.LoadOnceError{}
 	e.Add(errTestFail)
 	require.ErrorIs(t, e.LoadOnce(), errTestFail)
 	require.NoError(t, e.LoadOnce()) // already loaded
 }
 
 func TestLoadOnceError_LoadMarksDelivered(t *testing.T) {
-	e := &loadOnceError{}
+	e := &errs.LoadOnceError{}
 	e.Add(errTestFail)
 
 	// Load hands the error to a caller, so LoadOnce (Close's decision point) does

@@ -20,6 +20,7 @@ import (
 
 var (
 	ErrRangeUnsupported = errors.New("range unsupported")
+	ErrObjectChanged    = errors.New("object changed during read")
 )
 
 const (
@@ -45,6 +46,8 @@ type Reader struct {
 	mu         sync.Mutex
 	respBody   io.ReadCloser
 	noRangeErr error
+
+	etag string
 
 	opt *option
 }
@@ -276,6 +279,9 @@ func retryable(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, ErrObjectChanged) {
+		return false
+	}
 
 	if statusErr, ok := errors.AsType[httpc.StatusCodeError](err); ok {
 		code := int(statusErr)
@@ -299,6 +305,7 @@ func (r *Reader) head() error {
 	err := httpc.DoWithClient(r.ctx, http.MethodHead, r.url, r.c,
 		append(r.opt.httpOptions,
 			httpc.CheckStatusCode(nil, nil, http.StatusOK),
+			httpc.GetHeader(httpu.HeaderETag, &r.etag),
 			httpc.GetHeader(httpu.HeaderAcceptRanges, &headerAcceptRange),
 			httpc.GetContentLength(&contentLength))...)
 	if err != nil {
@@ -403,12 +410,24 @@ func (r *Reader) getPart(offset int64, n int64, opts ...httpc.Option) error {
 	end := min(offset+n-1, r.end-1)
 	ranges := fmt.Sprintf("bytes=%d-%d", offset, end)
 
-	allOpts := make([]httpc.Option, 0, len(r.opt.httpOptions)+len(opts)+2)
+	allOpts := make([]httpc.Option, 0, len(r.opt.httpOptions)+len(opts)+3)
 	allOpts = append(allOpts, httpc.WithHeaders("Range", ranges), httpc.CheckStatusCode(nil, nil, http.StatusOK, http.StatusPartialContent))
 	allOpts = append(allOpts, opts...)
 	allOpts = append(allOpts, r.opt.httpOptions...)
+	allOpts = append(allOpts, httpc.RespOptionFunc(r.checkETag))
 
 	return httpc.DoWithClient(r.ctx, http.MethodGet, r.url, r.c, allOpts...)
+}
+
+func (r *Reader) checkETag(resp *http.Response) error {
+	if r.etag == "" {
+		return nil
+	}
+	etag := resp.Header.Get(httpu.HeaderETag)
+	if r.etag != etag {
+		return errs.Wrapf(ErrObjectChanged, "etag changed: want %s, got %s", r.etag, etag)
+	}
+	return nil
 }
 
 func (r *Reader) retryGetNoRange() (io.ReadCloser, error) {

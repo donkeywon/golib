@@ -1,52 +1,13 @@
 package aio
 
 import (
-	"errors"
 	"io"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/donkeywon/golib/errs"
 )
-
-type loadOnceError struct {
-	mu     sync.RWMutex
-	errs   []error
-	loaded bool
-}
-
-func (e *loadOnceError) Has() bool {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	return len(e.errs) > 0
-}
-
-func (e *loadOnceError) LoadOnce() error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.loaded {
-		return nil
-	}
-	e.loaded = true
-	return errors.Join(e.errs...)
-}
-
-func (e *loadOnceError) Load() error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if len(e.errs) == 0 {
-		return nil
-	}
-
-	e.loaded = true
-	return errors.Join(e.errs...)
-}
-
-func (e *loadOnceError) Add(err error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	e.errs = append(e.errs, err)
-}
 
 type AsyncWriter struct {
 	opt option
@@ -59,7 +20,7 @@ type AsyncWriter struct {
 	closeOnce      sync.Once
 	closed         chan struct{}
 	asyncWriteDone chan struct{}
-	asyncWriteErr  loadOnceError
+	asyncWriteErr  errs.LoadOnceError
 	initOnce       sync.Once
 	initialized    atomic.Bool
 

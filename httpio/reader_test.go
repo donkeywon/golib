@@ -27,6 +27,10 @@ type rangableServer struct {
 	content       []byte
 	contentLength int64
 	supportRange  bool
+	etag          atomic.Value
+	// abortAfter > 0: range GETs write only abortAfter bytes then abort the
+	// connection, simulating a stream that dies mid-transfer.
+	abortAfter atomic.Int32
 
 	// request counters for retry testing
 	headCount atomic.Int32
@@ -43,6 +47,7 @@ func newRangableServer(content []byte) *rangableServer {
 		contentLength: int64(len(content)),
 		supportRange:  true,
 	}
+	s.etag.Store("v1")
 	s.Server = httptest.NewServer(http.HandlerFunc(s.handler))
 	return s
 }
@@ -52,12 +57,14 @@ func (s *rangableServer) handler(w http.ResponseWriter, r *http.Request) {
 	case http.MethodHead:
 		s.headCount.Add(1)
 		w.Header().Set("Content-Length", strconv.FormatInt(s.contentLength, 10))
+		w.Header().Set("ETag", s.etag.Load().(string))
 		if s.supportRange {
 			w.Header().Set("Accept-Ranges", "bytes")
 		}
 		w.WriteHeader(http.StatusOK)
 
 	case http.MethodGet:
+		w.Header().Set("ETag", s.etag.Load().(string))
 		cnt := s.getCount.Add(1)
 		if s.failGets > 0 && cnt <= s.failGets {
 			w.WriteHeader(s.failStatus)
@@ -75,6 +82,15 @@ func (s *rangableServer) handler(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, end, s.contentLength))
 			w.Header().Set("Content-Length", strconv.Itoa(len(chunk)))
 			w.WriteHeader(http.StatusPartialContent)
+			if n := int(s.abortAfter.Load()); n > 0 {
+				// declare Content-Length but send fewer bytes, then abort: the client
+				// sees the partial bytes followed by an unexpected EOF
+				w.Write(chunk[:min(n, len(chunk))])
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				panic(http.ErrAbortHandler)
+			}
 			w.Write(chunk)
 			return
 		}
@@ -1306,4 +1322,37 @@ func TestClose_UnblocksRead(t *testing.T) {
 	defer r.mu.Unlock()
 	assert.Nil(t, r.respBody, "the failed body must be released by the Read, not by Close")
 	assert.ErrorIs(t, r.noRangeErr, context.Canceled)
+}
+
+func TestRead_ObjectChanged(t *testing.T) {
+	s := newRangableServer([]byte("0123456789"))
+	defer s.Close()
+
+	// first GET dies after 5 bytes, so the second Read must re-GET the remaining range
+	s.abortAfter.Store(5)
+
+	r := s.newReader(context.Background(), Retry(3))
+	out := make([]byte, 5)
+	n, err := r.Read(out)
+	require.NoError(t, err)
+	require.Equal(t, 5, n)
+	require.Equal(t, "01234", string(out))
+
+	// swap the object version under the reader's feet
+	s.content = []byte("abcdefghij")
+	s.etag.Store("v2")
+	s.abortAfter.Store(0)
+
+	n, err = r.Read(out)
+	require.ErrorIs(t, err, ErrObjectChanged)
+	require.Equal(t, 0, n)
+	// mismatch is non-retryable: exactly 1 re-GET, not Retry(3) attempts
+	require.EqualValues(t, 2, s.getCount.Load())
+}
+
+func TestRetryable_ObjectChanged(t *testing.T) {
+	assert.False(t, retryable(ErrObjectChanged))
+	assert.False(t, retryable(fmt.Errorf("wrap: %w", ErrObjectChanged)))
+	assert.True(t, retryable(errors.New("net error")))
+	assert.False(t, retryable(nil))
 }

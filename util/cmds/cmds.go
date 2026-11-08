@@ -10,10 +10,6 @@ import (
 	"time"
 )
 
-const (
-	defaultWaitInterval = 10 * time.Millisecond
-)
-
 type Option func(cmd *exec.Cmd)
 
 func WithOptions(c *exec.Cmd, opts ...Option) {

@@ -2,6 +2,7 @@ package profd
 
 import (
 	"context"
+	"crypto/subtle"
 	"net/http"
 	"net/http/pprof"
 	"net/netip"
@@ -157,7 +158,7 @@ func (p *profd) auth(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	user, pass, ok := r.BasicAuth()
-	if ok && user == p.cfg.WebAuthUser && pass == p.cfg.WebAuthPwd {
+	if ok && subtle.ConstantTimeCompare([]byte(user), []byte(p.cfg.WebAuthUser)) == 1 && subtle.ConstantTimeCompare([]byte(pass), []byte(p.cfg.WebAuthPwd)) == 1 {
 		return true
 	}
 
