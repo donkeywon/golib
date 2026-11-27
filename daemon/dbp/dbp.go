@@ -21,6 +21,7 @@ var _ DBP = (*dbp)(nil)
 type DBP interface {
 	boot.Daemon
 	Get(string) *sql.DB
+	PoolCfg(string) (PoolCfg, bool)
 }
 
 type dbp struct {
@@ -71,11 +72,21 @@ func (d *dbp) Init(ctx context.Context) error {
 
 func (d *dbp) Run(ctx context.Context) error {
 	<-ctx.Done()
+	d.closeAll()
 	return ctx.Err()
 }
 
 func (d *dbp) SetCfg(cfg Cfg) {
 	d.cfg = cfg
+}
+
+func (d *dbp) PoolCfg(poolName string) (PoolCfg, bool) {
+	for i := range d.cfg.Pools {
+		if d.cfg.Pools[i].Name == poolName {
+			return d.cfg.Pools[i], true
+		}
+	}
+	return PoolCfg{}, false
 }
 
 func (d *dbp) checkDup() error {
@@ -123,11 +134,6 @@ func (d *dbp) checkDBReady(ctx context.Context, db *sql.DB, query string) error 
 
 	_, err := db.ExecContext(ctx, query)
 	return err
-}
-
-func (d *dbp) Stop(ctx context.Context) error {
-	d.closeAll()
-	return nil
 }
 
 func (d *dbp) closeAll() {

@@ -130,7 +130,7 @@ func (r *Raftd) waitLeader(ctx context.Context) error {
 			t.Reset(time.Second)
 			_, leaderID := r.LeaderWithID()
 			if string(leaderID) != "" {
-				r.l.Info().Str("leader_id", string(leaderID)).Msg("wait raft leader done")
+				r.l.Info().Str("leader_id", string(leaderID)).Msg("raft leader ready")
 				return nil
 			}
 
