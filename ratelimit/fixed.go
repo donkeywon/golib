@@ -20,12 +20,12 @@ type FixedCfg struct {
 	Burst int
 }
 
-func NewFixedCfg() *FixedCfg {
-	return &FixedCfg{}
+func NewFixedCfg() FixedCfg {
+	return FixedCfg{}
 }
 
 type Fixed struct {
-	cfg  *FixedCfg
+	cfg  FixedCfg
 	txRl *rate.Limiter
 	rxRl *rate.Limiter
 }
@@ -35,7 +35,7 @@ func NewFixed() *Fixed {
 }
 
 func (frl *Fixed) SetCfg(cfg any) {
-	frl.cfg = cfg.(*FixedCfg)
+	frl.cfg = cfg.(FixedCfg)
 }
 
 func (frl *Fixed) Init(ctx context.Context) error {

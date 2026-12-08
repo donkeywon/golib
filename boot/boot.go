@@ -71,17 +71,26 @@ func (s signalError) Error() string {
 	return s.signal.String()
 }
 
+type additionalCfg struct {
+	ptr   any
+	clone func() any
+}
+
 var (
-	_daemonTypes       []DaemonType // dependencies in order
+	_daemonTypes []DaemonType // dependencies in order
+	_daemonsMap  map[DaemonType]*daemonInfo
+
 	_additionalCfgKeys []string
-	_additionalCfgMap  = make(map[string]any)
-	_daemonsMap        map[DaemonType]*daemonInfo
+	_additionalCfgMap  = make(map[string]additionalCfg)
 
 	_stopping atomic.Bool
 )
 
 // Reg register a Daemon creator and its config creator.
 func Reg[C any](typ DaemonType, creator plugin.Creator[Daemon], cfgCreator plugin.CfgCreator[C]) {
+	if _, exists := _additionalCfgMap[string(typ)]; exists {
+		panic("daemon name conflict with additional cfg: " + string(typ))
+	}
 	if !slices.Contains(_daemonTypes, typ) {
 		_daemonTypes = append(_daemonTypes, typ)
 	}
@@ -89,14 +98,11 @@ func Reg[C any](typ DaemonType, creator plugin.Creator[Daemon], cfgCreator plugi
 }
 
 // RegCfg register additional config, cfg type must be pointer.
-func RegCfg[C any](name string, cfg C) {
+func RegCfg[C any](name string, cfg *C) {
 	if slices.Contains(_daemonTypes, DaemonType(name)) {
 		panic("cfg name conflict with daemon: " + name)
 	}
-	if !reflects.IsPointer(cfg) {
-		panic(fmt.Sprintf("cfg type must be pointer: %s/%T", name, cfg))
-	}
-	if reflects.IsNil(cfg) {
+	if cfg == nil {
 		panic(fmt.Sprintf("nil cfg: %s/%T", name, cfg))
 	}
 
@@ -104,7 +110,13 @@ func RegCfg[C any](name string, cfg C) {
 		_additionalCfgKeys = append(_additionalCfgKeys, name)
 	}
 
-	_additionalCfgMap[name] = cfg
+	_additionalCfgMap[name] = additionalCfg{
+		ptr: cfg,
+		clone: func() any {
+			clone := *cfg
+			return &clone
+		},
+	}
 }
 
 func Get[D Daemon](typ DaemonType) D {
@@ -171,36 +183,17 @@ func parseFlagsAndLoadCfg(opt ...Option) (options, map[string]any) {
 		panic("nil logger creator")
 	}
 
-	cfgMap, cfgKeys := buildCfgMap(&opts)
+	opts.CfgPath = preParseFlagsAndPrintHelpVersion(opts)
+	cfgMap, cfgKeys := buildCfgMap(&opts, false)
+
+	err := loadCfgFromFile(&opts, cfgMap)
+	if err != nil {
+		panic(errs.ErrToStackString(errs.Wrap(err, "load cfg from file failed")))
+	}
+
 	flagParser, err := buildFlagParser(&opts, cfgMap, cfgKeys)
 	if err != nil {
 		panic(errs.ErrToStackString(errs.Wrap(err, "build flag parser failed")))
-	}
-
-	_, err = flagParser.Parse()
-	if err != nil {
-		if e, ok := err.(*flags.Error); ok && e.Type == flags.ErrHelp {
-			os.Exit(0)
-		}
-
-		// flag parser output content
-		os.Exit(1)
-	}
-
-	if opts.PrintVersion {
-		fmt.Fprint(os.Stdout,
-			"version:"+buildinfo.Version+"\n"+
-				"build_time:"+buildinfo.BuildTime+"\n"+
-				"commit_time:"+buildinfo.CommitTime.Local().Format(time.DateTime)+"\n"+
-				"revision:"+buildinfo.Revision+"\n"+
-				"go:"+runtime.Version()+"\n"+
-				"arch:"+runtime.GOARCH+"\n")
-		os.Exit(0)
-	}
-
-	err = loadCfgFromFile(&opts, cfgMap)
-	if err != nil {
-		panic(errs.ErrToStackString(errs.Wrap(err, "load cfg from file failed")))
 	}
 
 	err = loadCfgFromFlagsAndEnv(flagParser)
@@ -214,6 +207,37 @@ func parseFlagsAndLoadCfg(opt ...Option) (options, map[string]any) {
 	}
 
 	return opts, cfgMap
+}
+
+func preParseFlagsAndPrintHelpVersion(opts options) string {
+	dryRunOpts := opts
+	dryRunCfgMap, dryRunCfgKeys := buildCfgMap(&dryRunOpts, true)
+	dryRunParser, err := buildFlagParser(&dryRunOpts, dryRunCfgMap, dryRunCfgKeys)
+	if err != nil {
+		panic(errs.ErrToStackString(errs.Wrap(err, "build flag parser failed")))
+	}
+
+	_, err = dryRunParser.Parse()
+	if err != nil {
+		if e, ok := errors.AsType[*flags.Error](err); ok && e.Type == flags.ErrHelp {
+			os.Exit(0)
+		}
+
+		// flag parser output content
+		os.Exit(1)
+	}
+
+	if dryRunOpts.PrintVersion {
+		fmt.Fprint(os.Stdout,
+			"version:"+buildinfo.Version+"\n"+
+				"build_time:"+buildinfo.BuildTime+"\n"+
+				"commit_time:"+buildinfo.CommitTime.Local().Format(time.DateTime)+"\n"+
+				"revision:"+buildinfo.Revision+"\n"+
+				"go:"+runtime.Version()+"\n"+
+				"arch:"+runtime.GOARCH+"\n")
+		os.Exit(0)
+	}
+	return dryRunOpts.CfgPath
 }
 
 func buildLogger(options *options) zerolog.Logger {
@@ -421,21 +445,33 @@ func validateCfg(cfgMap map[string]any) error {
 	return nil
 }
 
-func buildCfgMap(options *options) (map[string]any, []string) {
+func buildCfgMap(options *options, clone bool) (map[string]any, []string) {
 	cfgMap := make(map[string]any, len(_daemonTypes)+len(_additionalCfgKeys)+1)
 	cfgKeys := make([]string, 0, len(_daemonTypes)+len(_additionalCfgKeys)+1)
 
 	cfgKeys = append(cfgKeys, options.loggerCfgKey)
-	options.loggerCreator = reflects.ToPointerIfNot(options.loggerCreator).(LoggerCreator)
-	cfgMap[options.loggerCfgKey] = options.loggerCreator
+	if clone {
+		cfgMap[options.loggerCfgKey] = options.cloneLoggerCreator()
+	} else {
+		options.loggerCreator = reflects.ToPointerIfNot(options.loggerCreator).(LoggerCreator)
+		cfgMap[options.loggerCfgKey] = options.loggerCreator
+	}
 
 	for _, daemonType := range _daemonTypes {
 		cfg := plugin.CreateCfg[any](daemonType)
+		if cfg == nil {
+			continue
+		}
 		cfgMap[string(daemonType)] = reflects.ToPointerIfNot(cfg)
 		cfgKeys = append(cfgKeys, string(daemonType))
 	}
-	for key, cfg := range _additionalCfgMap {
-		cfgMap[key] = reflects.ToPointerIfNot(cfg)
+	for _, key := range _additionalCfgKeys {
+		ac := _additionalCfgMap[key]
+		if clone {
+			cfgMap[key] = ac.clone()
+		} else {
+			cfgMap[key] = ac.ptr
+		}
 		cfgKeys = append(cfgKeys, key)
 	}
 	return cfgMap, cfgKeys

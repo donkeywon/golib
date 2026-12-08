@@ -2,6 +2,7 @@ package boot
 
 import (
 	"context"
+	"reflect"
 	"time"
 
 	"github.com/donkeywon/golib/logs"
@@ -26,6 +27,22 @@ type options struct {
 	envPrefix         string
 	onCreated         map[DaemonType]OnCreatedFunc
 	daemonStopTimeout time.Duration
+}
+
+func (o *options) cloneLoggerCreator() any {
+	rv := reflect.ValueOf(o.loggerCreator)
+	if !rv.IsValid() {
+		return nil
+	}
+	if rv.Kind() == reflect.Pointer {
+		if rv.IsNil() || rv.Elem().Kind() != reflect.Struct {
+			return o.loggerCreator
+		}
+		cp := reflect.New(rv.Type().Elem())
+		cp.Elem().Set(rv.Elem())
+		return cp.Interface()
+	}
+	return reflects.ToPointerIfNot(o.loggerCreator)
 }
 
 func createOptions(opt ...Option) options {

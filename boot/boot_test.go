@@ -58,7 +58,7 @@ func TestBuildCfgMap_NoCfgCreator(t *testing.T) {
 
 	opts := createOptions()
 	require.NotPanics(t, func() {
-		buildCfgMap(&opts)
+		buildCfgMap(&opts, false)
 	}, "未注册 cfg creator 的 daemon 不应 panic(CreateCfg 返回 nil)")
 }
 
@@ -67,7 +67,7 @@ func TestBuildCfgMap_ValueCfg(t *testing.T) {
 	regTestDaemon(t)
 
 	opts := createOptions()
-	cfgMap, _ := buildCfgMap(&opts)
+	cfgMap, _ := buildCfgMap(&opts, false)
 
 	cfg := cfgMap[string(testDaemonType)]
 	require.NotNil(t, cfg)
@@ -81,7 +81,7 @@ func TestLoadCfgFromFile_ValueCfg(t *testing.T) {
 	cfgPath := writeTestCfg(t, string(testDaemonType)+":\n  field: hello\n  num: 42\n")
 	opts := createOptions()
 	opts.CfgPath = cfgPath
-	cfgMap, _ := buildCfgMap(&opts)
+	cfgMap, _ := buildCfgMap(&opts, false)
 
 	require.NoError(t, loadCfgFromFile(&opts, cfgMap))
 
@@ -99,7 +99,7 @@ func TestCreateDaemon_WithCfgFile(t *testing.T) {
 	cfgPath := writeTestCfg(t, string(testDaemonType)+":\n  field: hello\n  num: 42\n")
 	opts := createOptions()
 	opts.CfgPath = cfgPath
-	cfgMap, _ := buildCfgMap(&opts)
+	cfgMap, _ := buildCfgMap(&opts, false)
 	require.NoError(t, loadCfgFromFile(&opts, cfgMap))
 
 	require.NotPanics(t, func() {
@@ -113,7 +113,7 @@ func TestCreateDaemon_WithoutCfgFile(t *testing.T) {
 	regTestDaemon(t)
 
 	opts := createOptions()
-	cfgMap, _ := buildCfgMap(&opts)
+	cfgMap, _ := buildCfgMap(&opts, false)
 
 	require.NotPanics(t, func() {
 		cfg := cfgMap[string(testDaemonType)]

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 
 	"github.com/donkeywon/golib/boot"
 	"github.com/rs/zerolog"
@@ -12,6 +13,8 @@ import (
 const DaemonTypeHTTPd boot.DaemonType = "httpd"
 
 var _ HTTPd = (*httpd)(nil)
+
+const alreadyInitializedMsg = "httpd already initialized, register before httpd"
 
 type HTTPd interface {
 	boot.Daemon
@@ -38,6 +41,7 @@ type httpd struct {
 	patterns    []string
 	handlers    []http.Handler
 	middlewares []func(http.Handler) http.Handler
+	initialized bool
 }
 
 func New() boot.Daemon {
@@ -54,6 +58,7 @@ func (h *httpd) Init(ctx context.Context) error {
 		h.r.Handle(h.patterns[i], h.buildHandlerChain(h.handlers[i]))
 	}
 
+	h.initialized = true
 	h.s.Handler = h.r
 	return nil
 }
@@ -83,15 +88,24 @@ func (h *httpd) Run(ctx context.Context) error {
 }
 
 func (h *httpd) Use(mf ...func(http.Handler) http.Handler) {
+	if h.initialized {
+		panic(alreadyInitializedMsg)
+	}
 	h.middlewares = append(h.middlewares, mf...)
 }
 
 func (h *httpd) Handle(pattern string, handler http.Handler) {
+	if h.initialized {
+		panic(alreadyInitializedMsg)
+	}
 	h.patterns = append(h.patterns, pattern)
 	h.handlers = append(h.handlers, handler)
 }
 
 func (h *httpd) HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request)) {
+	if h.initialized {
+		panic(alreadyInitializedMsg)
+	}
 	h.patterns = append(h.patterns, pattern)
 	h.handlers = append(h.handlers, http.HandlerFunc(handler))
 }
@@ -102,6 +116,9 @@ func (h *httpd) SetCfg(cfg Cfg) {
 }
 
 func (h *httpd) SetRouter(r Router) {
+	if h.initialized {
+		panic(alreadyInitializedMsg)
+	}
 	h.r = r
 }
 
@@ -115,8 +132,8 @@ func (h *httpd) Logger() *zerolog.Logger {
 
 func (h *httpd) buildHandlerChain(next http.Handler) http.Handler {
 	handler := next
-	for i := len(h.middlewares) - 1; i >= 0; i-- {
-		handler = h.middlewares[i](handler)
+	for _, m := range slices.Backward(h.middlewares) {
+		handler = m(handler)
 	}
 	return handler
 }

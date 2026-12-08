@@ -30,12 +30,12 @@ type HostCfg struct {
 	MinMBps         int    `json:"min_mbps"         yaml:"minMBps"         validate:"gte=0"`
 }
 
-func NewHostCfg() *HostCfg {
-	return &HostCfg{}
+func NewHostCfg() HostCfg {
+	return HostCfg{}
 }
 
 type Host struct {
-	cfg *HostCfg
+	cfg HostCfg
 
 	nicSpeedMBps int
 	maxMBps      int
@@ -65,7 +65,7 @@ func NewHost() *Host {
 }
 
 func (h *Host) SetCfg(cfg any) {
-	h.cfg = cfg.(*HostCfg)
+	h.cfg = cfg.(HostCfg)
 }
 
 func (h *Host) Init(ctx context.Context) error {

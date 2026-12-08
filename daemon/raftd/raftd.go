@@ -128,7 +128,7 @@ func (r *Raftd) waitLeader(ctx context.Context) error {
 			return ctx.Err()
 		case <-t.C:
 			t.Reset(time.Second)
-			_, leaderID := r.LeaderWithID()
+			_, leaderID := r.Raft().LeaderWithID()
 			if string(leaderID) != "" {
 				r.l.Info().Str("leader_id", string(leaderID)).Msg("raft leader ready")
 				return nil
@@ -156,16 +156,8 @@ func (r *Raftd) SetFSM(fsm raft.FSM) {
 	r.fsm = fsm
 }
 
-func (r *Raftd) State() raft.RaftState {
-	return r.r.State()
-}
-
-func (r *Raftd) LeaderWithID() (raft.ServerAddress, raft.ServerID) {
-	return r.r.LeaderWithID()
-}
-
 func (r *Raftd) HasLeader() bool {
-	_, leaderID := r.LeaderWithID()
+	_, leaderID := r.Raft().LeaderWithID()
 	return string(leaderID) != ""
 }
 
