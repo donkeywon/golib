@@ -1,8 +1,10 @@
 package httpu
 
 import (
+	"bufio"
 	"encoding/json/v2"
 	"encoding/xml"
+	"errors"
 	"io"
 	"net/http"
 
@@ -110,11 +112,14 @@ func setContentTypeHeader(w http.ResponseWriter, t string) {
 }
 
 func ReqToJSON(r *http.Request, obj any) error {
-	err := json.UnmarshalRead(r.Body, obj)
-	if err == io.EOF {
+	if r.Body == nil {
 		return nil
 	}
-	return err
+	br := bufio.NewReader(r.Body)
+	if _, err := br.Peek(1); errors.Is(err, io.EOF) {
+		return nil
+	}
+	return json.UnmarshalRead(br, obj)
 }
 
 func ReqToXML(r *http.Request, obj any) error {

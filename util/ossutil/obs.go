@@ -1,4 +1,4 @@
-package ossu
+package ossutil
 
 import (
 	"crypto/hmac"
@@ -14,7 +14,7 @@ import (
 	"github.com/donkeywon/golib/util/httpu"
 )
 
-var obsURLRegex = regexp.MustCompile(`([a-z0-9\-\.]{3,63})\.obs\..+\.com(\/.*)`)
+var obsURLRegex = regexp.MustCompile(`([a-z0-9\-\.]{3,63})\.obs\.[^\/]+\.com(\/[^?]*)?`)
 
 const obsURLMatchCount = 3
 

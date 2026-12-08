@@ -10,7 +10,7 @@ import (
 	"github.com/avast/retry-go/v4"
 	"github.com/donkeywon/golib/errs"
 	"github.com/donkeywon/golib/util/httpc"
-	"github.com/donkeywon/golib/util/ossu"
+	"github.com/donkeywon/golib/util/ossutil"
 )
 
 const appendURLSuffix = "?append"
@@ -28,7 +28,7 @@ func NewAppendWriter(ctx context.Context, cfg Cfg) *AppendWriter {
 	cfg.setDefaults()
 	w := &AppendWriter{
 		cfg:    cfg,
-		isBlob: ossu.IsAzblob(cfg.URL),
+		isBlob: ossutil.IsAzblob(cfg.URL),
 	}
 	w.ctx, w.cancel = context.WithCancel(ctx)
 	w.offset = cfg.Offset
@@ -73,7 +73,7 @@ func (w *AppendWriter) init() error {
 		return nil
 	}
 	err := retry.Do(
-		func() error { return ossu.CreateAppendBlob(w.ctx, w.cfg.URL, w.cfg.Ak, w.cfg.Sk) },
+		func() error { return ossutil.CreateAppendBlob(w.ctx, w.cfg.URL, w.cfg.Ak, w.cfg.Sk) },
 		retry.Attempts(uint(w.cfg.Retry)),
 		retry.LastErrorOnly(true),
 		retry.Context(w.ctx),
@@ -86,7 +86,7 @@ func (w *AppendWriter) init() error {
 }
 
 func (w *AppendWriter) addAuth(req *http.Request) error {
-	return ossu.Sign(req, w.cfg.Ak, w.cfg.Sk, w.cfg.Region)
+	return ossutil.Sign(req, w.cfg.Ak, w.cfg.Sk, w.cfg.Region)
 }
 
 func (w *AppendWriter) retryAppendPart(p []byte) error {
@@ -114,7 +114,7 @@ func (w *AppendWriter) appendPart(opts ...httpc.Option) error {
 	if w.isBlob {
 		url = w.cfg.URL + "?comp=appendblock"
 		allOpts = append(allOpts,
-			httpc.WithHeaders(ossu.HeaderAzblobAppendPositionHeader, strconv.FormatInt(w.offset, 10)),
+			httpc.WithHeaders(ossutil.HeaderAzblobAppendPositionHeader, strconv.FormatInt(w.offset, 10)),
 			httpc.CheckStatusCode(respBody, &respStatusCode, http.StatusCreated),
 		)
 	} else {
@@ -136,7 +136,7 @@ func (w *AppendWriter) appendPart(opts ...httpc.Option) error {
 		return nil
 	}
 
-	pos, exists, err := ossu.GetNextPositionFromResponseHeader(header)
+	pos, exists, err := ossutil.GetNextPositionFromResponseHeader(header)
 	if err != nil {
 		return errs.Wrap(err, "failed to get next position from response")
 	}

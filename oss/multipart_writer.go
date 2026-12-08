@@ -15,7 +15,7 @@ import (
 	"github.com/donkeywon/golib/errs"
 	"github.com/donkeywon/golib/util/httpc"
 	"github.com/donkeywon/golib/util/httpu"
-	"github.com/donkeywon/golib/util/ossu"
+	"github.com/donkeywon/golib/util/ossutil"
 )
 
 type MultiPartWriter struct {
@@ -48,7 +48,7 @@ func NewMultiPartWriter(ctx context.Context, cfg Cfg) *MultiPartWriter {
 	w := &MultiPartWriter{
 		ctx:     ctx,
 		cfg:     cfg,
-		isBlob:  ossu.IsAzblob(cfg.URL),
+		isBlob:  ossutil.IsAzblob(cfg.URL),
 		closeCh: make(chan struct{}),
 	}
 
@@ -302,7 +302,7 @@ func (w *MultiPartWriter) complete() error {
 }
 
 func (w *MultiPartWriter) addAuth(req *http.Request) error {
-	return ossu.Sign(req, w.cfg.Ak, w.cfg.Sk, w.cfg.Region)
+	return ossutil.Sign(req, w.cfg.Ak, w.cfg.Sk, w.cfg.Region)
 }
 
 func (w *MultiPartWriter) initMultiPart() (string, error) {

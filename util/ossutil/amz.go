@@ -1,4 +1,4 @@
-package ossu
+package ossutil
 
 import (
 	"bytes"
@@ -79,7 +79,7 @@ func AmzSign(req *http.Request, ak string, sk string, region string) error {
 	var rawQuery strings.Builder
 	rawQuery.WriteString(strings.ReplaceAll(query.Encode(), "+", "%20"))
 
-	canonicalURI := escapePath(getURIPath(req.URL), false)
+	canonicalURI := getURIPath(req.URL)
 
 	canonicalString := buildCanonicalString(
 		req.Method,

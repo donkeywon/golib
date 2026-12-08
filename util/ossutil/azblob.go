@@ -1,4 +1,4 @@
-package ossu
+package ossutil
 
 import (
 	"bytes"

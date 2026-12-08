@@ -1,4 +1,4 @@
-package ossu
+package ossutil
 
 import (
 	"crypto/hmac"
@@ -21,7 +21,7 @@ const (
 	aliOSSDomainSuffix = ".aliyuncs.com"
 )
 
-var aliOSSURLRegex = regexp.MustCompile(`([a-z0-9\-]{3,63})\.[^\.]+\.aliyuncs\.com(\/.*)`)
+var aliOSSURLRegex = regexp.MustCompile(`([a-z0-9\-]{3,63})\.[^\./]+\.aliyuncs\.com(\/[^?]*)?`)
 
 func IsAliOSS(url string) bool {
 	return strings.Contains(url, aliOSSDomainSuffix)
@@ -32,7 +32,11 @@ func ParseAliOSSURL(url string) (bool, string, string) {
 	if len(matchRes) != 3 {
 		return false, "", ""
 	}
-	return true, matchRes[1], matchRes[2]
+	obj := matchRes[2]
+	if obj == "" {
+		obj = "/"
+	}
+	return true, matchRes[1], obj
 }
 
 func AliSign(req *http.Request, ak, sk, region string) error {
@@ -109,7 +113,7 @@ func aliCalcCanonicalRequest(req *http.Request, additionalHeaders []string) stri
 
 	// Canonical Uri
 	_, bucket, _ := ParseAliOSSURL(req.URL.String())
-	canonicalURI := escapePath("/"+bucket+getURIPath(req.URL), false)
+	canonicalURI := "/" + bucket + getURIPath(req.URL)
 
 	// Canonical Query
 	query := strings.ReplaceAll(req.URL.RawQuery, "+", "%20")
