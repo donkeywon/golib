@@ -81,3 +81,7 @@ func MustKillGroup(ctx context.Context, pgid int, interval time.Duration, count 
 
 	return ErrProcessNotExit
 }
+
+func GroupExists(pgid int) (bool, error) {
+	return Exists(pgid)
+}

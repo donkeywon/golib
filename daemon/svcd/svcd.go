@@ -9,6 +9,7 @@ import (
 	"github.com/donkeywon/golib/boot"
 	"github.com/donkeywon/golib/errs"
 	"github.com/donkeywon/golib/plugin"
+	"github.com/donkeywon/golib/util/reflects"
 )
 
 const DaemonTypeSvcd boot.DaemonType = "svcd"
@@ -19,44 +20,112 @@ type Name string
 
 const initSize = 64
 
-var (
-	_svcFQNs        = make([]string, 0, initSize)
-	_svcCreatorsMap = make(map[string]plugin.Creator[Svc], initSize)
-	_svcMap         = make(map[string]Svc, initSize)
-	_svcCfgMap      = make(map[string]any, initSize)
-	_svcCfgSetters  = make(map[string]func(s Svc, cfg any), initSize)
-	_svcd           = &svcd{}
-)
+var defaultSvcd = newSvcd()
 
-type svcd struct {
-	Cfg
+var _ boot.AdditionalCfgProvider = (*Svcd)(nil)
+
+type Svcd struct {
+	cfg Cfg
+
+	svcFQNs        []string
+	svcCreatorsMap map[string]plugin.Creator[Svc]
+	svcMap         map[string]Svc
+	svcCfgs        map[string]boot.AdditionalCfg
+	svcCfgSetters  map[string]func(s Svc)
 }
 
-func New() boot.Daemon {
-	return _svcd
+func Default() boot.Daemon {
+	return defaultSvcd
 }
 
-func (s *svcd) Init(ctx context.Context) error {
-	for _, fqn := range _svcFQNs {
-		creator := _svcCreatorsMap[fqn]
+func newSvcd() *Svcd {
+	return &Svcd{
+		svcFQNs:        make([]string, 0, initSize),
+		svcCreatorsMap: make(map[string]plugin.Creator[Svc], initSize),
+		svcMap:         make(map[string]Svc, initSize),
+		svcCfgs:        make(map[string]boot.AdditionalCfg, initSize),
+		svcCfgSetters:  make(map[string]func(s Svc), initSize),
+	}
+}
+
+func (s *Svcd) AdditionalCfgs() []boot.AdditionalCfg {
+	cfgs := make([]boot.AdditionalCfg, 0, len(s.svcCfgs))
+	for _, fqn := range s.svcFQNs {
+		if cfg, ok := s.svcCfgs[fqn]; ok {
+			cfgs = append(cfgs, cfg)
+		}
+	}
+	return cfgs
+}
+
+func (s *Svcd) Init(ctx context.Context) error {
+	for _, fqn := range s.svcFQNs {
+		creator := s.svcCreatorsMap[fqn]
 
 		ins := creator()
-		if ins == nil {
+		if reflects.IsNil(ins) {
 			return errs.Errorf("nil svc: %s", fqn)
 		}
 
-		_svcMap[fqn] = ins
-		if cfg, hasCfg := _svcCfgMap[fqn]; hasCfg {
-			_svcCfgSetters[fqn](ins, reflect.ValueOf(cfg).Elem().Interface())
+		s.svcMap[fqn] = ins
+		if setter, hasCfg := s.svcCfgSetters[fqn]; hasCfg {
+			setter(ins)
 		}
 	}
 
 	return nil
 }
 
-func (s *svcd) Run(ctx context.Context) error {
+func (s *Svcd) SetCfg(cfg Cfg) {
+	s.cfg = cfg
+}
+
+func (s *Svcd) Run(ctx context.Context) error {
 	<-ctx.Done()
 	return ctx.Err()
+}
+
+func (s *Svcd) Get[S Svc](ns Namespace, m Module, n Name) S {
+	fqn := buildFQN(ns, m, n)
+	ins, exists := s.svcMap[fqn]
+	if !exists {
+		panic(fmt.Errorf("svc not exists, register first or incorrect dependencies order, FQN: %s", fqn))
+	}
+
+	svcIns, ok := ins.(S)
+	if !ok {
+		panic(fmt.Errorf("svc %s is not type of %s", fqn, reflect.TypeFor[S]()))
+	}
+
+	return svcIns
+}
+
+func (s *Svcd) Reg[C any](ns Namespace, m Module, n Name, creator plugin.Creator[Svc], cfgCreator plugin.CfgCreator[C]) {
+	validate(ns, m, n, creator, cfgCreator)
+
+	fqn := buildFQN(ns, m, n)
+	if _, exists := s.svcCreatorsMap[fqn]; !exists {
+		s.svcFQNs = append(s.svcFQNs, fqn)
+	}
+	s.svcCreatorsMap[fqn] = creator
+
+	if cfgCreator != nil {
+		cfg := cfgCreator()
+		cfgPtr := &cfg
+		s.svcCfgs[fqn] = boot.NewAdditionalCfg(fqn, cfgPtr)
+		s.svcCfgSetters[fqn] = func(ins Svc) { plugin.SetCfg(ins, *cfgPtr) }
+	} else {
+		delete(s.svcCfgs, fqn)
+		delete(s.svcCfgSetters, fqn)
+	}
+}
+
+func Get[S Svc](ns Namespace, m Module, n Name) S {
+	return defaultSvcd.Get[S](ns, m, n)
+}
+
+func Reg[C any](ns Namespace, m Module, n Name, creator plugin.Creator[Svc], cfgCreator plugin.CfgCreator[C]) {
+	defaultSvcd.Reg[C](ns, m, n, creator, cfgCreator)
 }
 
 func buildFQN(ns Namespace, m Module, n Name) string {
@@ -82,48 +151,5 @@ func validate[C any](ns Namespace, m Module, n Name, creator plugin.Creator[Svc]
 	}
 	if cfgCreator != nil && reflect.TypeFor[C]().Kind() != reflect.Struct {
 		panic(fmt.Sprintf("svc cfg creator return non-struct type, FQN: %s.%s.%s", ns, m, n))
-	}
-
-	// allow duplicate reg for replacing or testing
-	// fqn := buildFQN(ns, m, n)
-	// _, exists := _svcMap[fqn]
-	// if exists {
-	// 	panic("duplicate reg")
-	// }
-}
-
-func Get[S Svc](ns Namespace, m Module, n Name) S {
-	fqn := buildFQN(ns, m, n)
-	ins, exists := _svcMap[fqn]
-	if !exists {
-		panic(fmt.Errorf("svc not exists, register first or incorrect dependencies order, FQN: %s", fqn))
-	}
-
-	s, ok := ins.(S)
-	if !ok {
-		panic(fmt.Errorf("svc %s is not type of %s", fqn, reflect.TypeFor[S]()))
-	}
-
-	return s
-}
-
-func Reg[C any](ns Namespace, m Module, n Name, creator plugin.Creator[Svc], cfgCreator plugin.CfgCreator[C]) {
-	validate(ns, m, n, creator, cfgCreator)
-
-	fqn := buildFQN(ns, m, n)
-	if _, exists := _svcCreatorsMap[fqn]; !exists {
-		_svcFQNs = append(_svcFQNs, fqn)
-	}
-	_svcCreatorsMap[fqn] = creator
-
-	if cfgCreator != nil {
-		cfg := cfgCreator()
-		cfgPtr := &cfg
-		boot.RegCfg(fqn, cfgPtr)
-		_svcCfgMap[fqn] = cfgPtr
-		_svcCfgSetters[fqn] = func(s Svc, cfg any) { plugin.SetCfg(s, cfg.(C)) }
-	} else {
-		delete(_svcCfgMap, fqn)
-		delete(_svcCfgSetters, fqn)
 	}
 }

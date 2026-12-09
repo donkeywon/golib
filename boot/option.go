@@ -12,13 +12,13 @@ import (
 
 type OnCreatedFunc func(context.Context, Daemon)
 
-type Option func(*options)
+type Option func(*booterOption)
 
 type LoggerCreator interface {
 	Create() (zerolog.Logger, error)
 }
 
-type options struct {
+type booterOption struct {
 	CfgPath      string `env:"CFG_PATH" description:"config file path"   long:"config"  short:"c"`
 	PrintVersion bool   `               description:"print version info" long:"version" short:"v"`
 
@@ -29,7 +29,7 @@ type options struct {
 	daemonStopTimeout time.Duration
 }
 
-func (o *options) cloneLoggerCreator() any {
+func (o *booterOption) cloneLoggerCreator() any {
 	rv := reflect.ValueOf(o.loggerCreator)
 	if !rv.IsValid() {
 		return nil
@@ -45,8 +45,8 @@ func (o *options) cloneLoggerCreator() any {
 	return reflects.ToPointerIfNot(o.loggerCreator)
 }
 
-func createOptions(opt ...Option) options {
-	options := options{
+func createOptions(opt ...Option) booterOption {
+	options := booterOption{
 		onCreated:         make(map[DaemonType]OnCreatedFunc),
 		loggerCfgKey:      "log",
 		loggerCreator:     logs.NewRotateLoggerCreator(),
@@ -61,13 +61,13 @@ func createOptions(opt ...Option) options {
 }
 
 func CfgPath(cfgPath string) Option {
-	return func(o *options) {
+	return func(o *booterOption) {
 		o.CfgPath = cfgPath
 	}
 }
 
 func EnvPrefix(envPrefix string) Option {
-	return func(o *options) {
+	return func(o *booterOption) {
 		o.envPrefix = envPrefix
 	}
 }
@@ -79,20 +79,20 @@ func WithLoggerCreator(cfgKey string, c LoggerCreator) Option {
 	if c == nil || reflects.IsNil(c) {
 		panic("nil logger creator")
 	}
-	return func(o *options) {
+	return func(o *booterOption) {
 		o.loggerCfgKey = cfgKey
 		o.loggerCreator = c
 	}
 }
 
 func OnCreated(t DaemonType, f OnCreatedFunc) Option {
-	return func(o *options) {
+	return func(o *booterOption) {
 		o.onCreated[t] = f
 	}
 }
 
 func DaemonStopTimeout(t time.Duration) Option {
-	return func(o *options) {
+	return func(o *booterOption) {
 		if t > 0 {
 			o.daemonStopTimeout = t
 		}

@@ -50,7 +50,7 @@ func MustKill(ctx context.Context, pid int, interval time.Duration, count int, s
 }
 
 func MustKillGroup(ctx context.Context, pgid int, interval time.Duration, count int, sig ...syscall.Signal) error {
-	exists, err := groupExists(pgid)
+	exists, err := GroupExists(pgid)
 	if err != nil {
 		return err
 	}
@@ -75,7 +75,7 @@ func MustKillGroup(ctx context.Context, pgid int, interval time.Duration, count 
 	return ErrProcessNotExit
 }
 
-func groupExists(pgid int) (bool, error) {
+func GroupExists(pgid int) (bool, error) {
 	if pgid <= 1 {
 		return false, errs.Wrapf(syscall.EINVAL, "invalid pgid: %d", pgid)
 	}

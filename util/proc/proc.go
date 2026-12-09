@@ -33,7 +33,7 @@ func WaitProcExit(ctx context.Context, pid int, interval time.Duration, count in
 }
 
 func WaitGroupExit(ctx context.Context, pgid int, interval time.Duration, count int) error {
-	return waitExit(ctx, interval, count, func() (bool, error) { return groupExists(pgid) })
+	return waitExit(ctx, interval, count, func() (bool, error) { return GroupExists(pgid) })
 }
 
 func waitExit(ctx context.Context, interval time.Duration, count int, exists func() (bool, error)) error {

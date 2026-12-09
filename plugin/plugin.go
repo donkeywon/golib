@@ -78,14 +78,16 @@ func validate[P Plugin, C any](typ any, creator Creator[P], cfgCreator CfgCreato
 
 func (r *Registry) CreateWithCfg[P Plugin, C any](typ any, cfg C) P {
 	p := r.Create[P](typ)
+	r.SetCfg(typ, p, cfg)
+	return p
+}
 
+func (r *Registry) SetCfg[C any](typ any, p any, cfg C) {
 	if cfgSetter, ok := r.pluginCfgSetters[typ]; ok {
 		cfgSetter(p, cfg)
 	} else if !reflects.IsNil(cfg) {
 		SetCfg(p, cfg)
 	}
-
-	return p
 }
 
 func (r *Registry) CreateCfg[C any](typ any) C {

@@ -2,6 +2,7 @@ package boot
 
 import (
 	"context"
+	"fmt"
 	"os"
 )
 
@@ -13,6 +14,33 @@ type Daemon interface {
 
 type initializer interface {
 	Init(context.Context) error
+}
+
+type AdditionalCfg struct {
+	name  string
+	ptr   any
+	clone func() any
+}
+
+func NewAdditionalCfg[C any](name string, cfg *C) AdditionalCfg {
+	if name == "" {
+		panic("empty cfg name")
+	}
+	if cfg == nil {
+		panic(fmt.Sprintf("nil cfg: %s/%T", name, cfg))
+	}
+	return AdditionalCfg{
+		name: name,
+		ptr:  cfg,
+		clone: func() any {
+			clone := *cfg
+			return &clone
+		},
+	}
+}
+
+type AdditionalCfgProvider interface {
+	AdditionalCfgs() []AdditionalCfg
 }
 
 type daemonInfo struct {
