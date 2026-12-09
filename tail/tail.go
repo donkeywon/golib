@@ -8,7 +8,6 @@ import (
 	"sync/atomic"
 
 	"github.com/donkeywon/golib/errs"
-	"github.com/donkeywon/golib/util/paths"
 	"github.com/fsnotify/fsnotify"
 )
 
@@ -30,21 +29,10 @@ func Offset(n int64) Option {
 	}
 }
 
-func WithWatcher(w *fsnotify.Watcher) Option {
-	return func(r *Reader) {
-		if w != nil {
-			r.withWatcher = true
-			r.watcher = w
-		}
-	}
-}
-
 type Reader struct {
 	file          *os.File
-	withWatcher   bool
 	watcher       *fsnotify.Watcher
 	closed        chan struct{}
-	filepath      string
 	offset        int64
 	closeOnceFunc func() error
 }
@@ -52,13 +40,8 @@ type Reader struct {
 func NewReader(path string, opts ...Option) (*Reader, error) {
 	var err error
 
-	if paths.DirExist(path) {
-		return nil, ErrTailDir
-	}
-
 	r := &Reader{
-		filepath: path,
-		closed:   make(chan struct{}),
+		closed: make(chan struct{}),
 	}
 	for _, opt := range opts {
 		opt(r)
@@ -70,7 +53,7 @@ func NewReader(path string, opts ...Option) (*Reader, error) {
 		if r.file != nil {
 			allErr = append(allErr, r.file.Close())
 		}
-		if !r.withWatcher && r.watcher != nil {
+		if r.watcher != nil {
 			allErr = append(allErr, r.watcher.Close())
 		}
 		return errors.Join(allErr...)
@@ -81,6 +64,14 @@ func NewReader(path string, opts ...Option) (*Reader, error) {
 		return nil, err
 	}
 
+	fs, err := r.file.Stat()
+	if err != nil {
+		return nil, errs.Wrapf(err, "get file stat failed: %s", path)
+	}
+	if fs.IsDir() {
+		return nil, ErrTailDir
+	}
+
 	if r.offset > 0 {
 		_, err = r.file.Seek(r.offset, io.SeekStart)
 		if err != nil {
@@ -88,11 +79,9 @@ func NewReader(path string, opts ...Option) (*Reader, error) {
 		}
 	}
 
-	if r.watcher == nil {
-		r.watcher, err = fsnotify.NewWatcher()
-		if err != nil {
-			return nil, r.closeWithErr(errs.Wrap(err, "create notify watcher failed"))
-		}
+	r.watcher, err = fsnotify.NewWatcher()
+	if err != nil {
+		return nil, r.closeWithErr(errs.Wrap(err, "create notify watcher failed"))
 	}
 
 	err = r.watcher.Add(path)
@@ -104,24 +93,40 @@ func NewReader(path string, opts ...Option) (*Reader, error) {
 }
 
 func (r *Reader) Read(p []byte) (nr int, err error) {
+	select {
+	case <-r.closed:
+		return 0, io.EOF
+	default:
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+
 	for {
 		nr, err = r.read(p)
 		if err != nil {
 			if errors.Is(err, errTailClosed) {
 				return 0, io.EOF
 			}
-			return
+			return nr, err
 		}
 		if nr > 0 {
 			return nr, nil
 		}
 
+		truncated, err := r.resetOffsetIfTruncated()
+		if err != nil {
+			if errors.Is(err, errTailClosed) {
+				return 0, io.EOF
+			}
+			return 0, err
+		}
+		if truncated {
+			continue
+		}
+
 		err = r.wait()
 		if err == nil {
-			err = r.resetOffsetIfTruncated()
-			if err != nil {
-				return 0, err
-			}
 			continue
 		}
 		if errors.Is(err, errTailClosed) {
@@ -131,20 +136,26 @@ func (r *Reader) Read(p []byte) (nr int, err error) {
 	}
 }
 
-func (r *Reader) resetOffsetIfTruncated() error {
+func (r *Reader) resetOffsetIfTruncated() (bool, error) {
 	fi, err := r.file.Stat()
 	if err != nil {
-		return err
+		if errors.Is(err, os.ErrClosed) {
+			return false, errTailClosed
+		}
+		return false, err
 	}
 	if fi.Size() >= atomic.LoadInt64(&r.offset) {
-		return nil
+		return false, nil
 	}
 	_, err = r.file.Seek(0, io.SeekStart)
 	if err != nil {
-		return err
+		if errors.Is(err, os.ErrClosed) {
+			return false, errTailClosed
+		}
+		return false, err
 	}
 	atomic.StoreInt64(&r.offset, 0)
-	return nil
+	return true, nil
 }
 
 func (r *Reader) read(p []byte) (int, error) {
