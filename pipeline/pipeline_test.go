@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"runtime"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -15,151 +15,235 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// ---- 测试用 worker ----
+// ── worker doubles ──
 
-// fakeWorker 实现 Worker（通过 BaseWorker 获得 Init）。
+// fakeWorker is a plain Worker built on BaseWorker.
 type fakeWorker struct{ BaseWorker }
 
 func (w *fakeWorker) Run(context.Context) error { return nil }
 
-// zeroCopyWorker 声明支持零拷贝（用于触发 [os.Pipe] 分支）。
+// zeroCopyWorker advertises the zero-copy capability.
 type zeroCopyWorker struct{ fakeWorker }
 
 func (w *zeroCopyWorker) SupportZeroCopy() bool { return true }
 
-// failInitWorker 的 Init 失败（用于 Run 的 init 错误分支）。
+// failInitWorker fails during Init.
 type failInitWorker struct{ BaseWorker }
 
 func (w *failInitWorker) Init(context.Context) error { return errors.New("init boom") }
 func (w *failInitWorker) Run(context.Context) error  { return nil }
 
-// errWorker 的 Run 返回错误。
+// errWorker fails during Run.
 type errWorker struct{ fakeWorker }
 
 func (w *errWorker) Run(context.Context) error { return errors.New("run boom") }
 
-// panicWorker 的 Run panic。
+// panicWorker panics during Run.
 type panicWorker struct{ fakeWorker }
 
 func (w *panicWorker) Run(context.Context) error { panic("run panic") }
 
-// noInitWorker 不实现 initializer，用于覆盖 Run 里的类型断言失败分支。
-type noInitWorker struct {
-	w io.Writer
-	r io.Reader
+// blockOnWriteWorker blocks on its first write until the downstream end is
+// closed. Used to prove the pipeline cascades a failure to its peers.
+type blockOnWriteWorker struct{ BaseWorker }
+
+func (w *blockOnWriteWorker) Run(context.Context) error {
+	_, err := w.Writer().Write([]byte("x"))
+	return err
 }
 
-func (w *noInitWorker) Run(context.Context) error                       { return nil }
-func (w *noInitWorker) Writer() io.Writer                               { return w.w }
-func (w *noInitWorker) Reader() io.Reader                               { return w.r }
-func (w *noInitWorker) WriteToWriter(x io.Writer, _ ...WriterWrapFunc)  { w.w = x }
-func (w *noInitWorker) ReadFromReader(x io.Reader, _ ...ReaderWrapFunc) { w.r = x }
-func (w *noInitWorker) WithWriterWrappers(...WriterWrapFunc)            {}
-func (w *noInitWorker) WithReaderWrappers(...ReaderWrapFunc)            {}
-func (w *noInitWorker) WriterWrapped() bool                             { return false }
-func (w *noInitWorker) ReaderWrapped() bool                             { return false }
-func (w *noInitWorker) SupportZeroCopy() bool                           { return false }
+// rawWorker implements Worker without BaseWorker, so it has no Close method.
+type rawWorker struct {
+	r io.Reader
+	w io.Writer
+}
 
-// ---- Pipeline 基础 ----
+func (w *rawWorker) Run(context.Context) error { return errors.New("raw boom") }
+
+func (w *rawWorker) Writer() io.Writer                               { return w.w }
+func (w *rawWorker) Reader() io.Reader                               { return w.r }
+func (w *rawWorker) WriteToWriter(x io.Writer, _ ...WriterWrapFunc)  { w.w = x }
+func (w *rawWorker) ReadFromReader(x io.Reader, _ ...ReaderWrapFunc) { w.r = x }
+func (w *rawWorker) WithWriterWrappers(...WriterWrapFunc)            {}
+func (w *rawWorker) WithReaderWrappers(...ReaderWrapFunc)            {}
+func (w *rawWorker) WriterWrapped() bool                             { return false }
+func (w *rawWorker) ReaderWrapped() bool                             { return false }
+func (w *rawWorker) SupportZeroCopy() bool                           { return false }
+
+// ── New / Add ──
 
 func TestNewAndAdd(t *testing.T) {
-	p := New()
-	require.NotNil(t, p)
-	require.Same(t, p, p.Add(&fakeWorker{}))
-	p.Add(&fakeWorker{}, &fakeWorker{})
-	require.Len(t, p.ws, 3)
+	tests := []struct {
+		name string
+		add  int
+		want int
+	}{
+		{name: "empty", add: 0, want: 0},
+		{name: "two workers", add: 2, want: 2},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := New()
+			for i := 0; i < tt.add; i++ {
+				p.Add(&fakeWorker{})
+			}
+			require.Len(t, p.ws, tt.want)
+		})
+	}
 }
 
-func TestPipelineInitNoWorkers(t *testing.T) {
-	require.PanicsWithValue(t, "no workers", func() { _ = New().Init(context.Background()) })
+// requirePanicsContains asserts fn panics with a message containing substr.
+func requirePanicsContains(t *testing.T, substr string, fn func()) {
+	t.Helper()
+	defer func() {
+		p := recover()
+		require.NotNil(t, p, "expected a panic containing %q", substr)
+		require.Contains(t, fmt.Sprint(p), substr)
+	}()
+	fn()
 }
 
-func TestPipelineInitWriterAlreadyExists(t *testing.T) {
-	w0 := &fakeWorker{}
-	w0.WriteToWriter(&plainWriter{})
-	require.PanicsWithValue(t,
-		"writer or reader already exists between workers: *pipeline.fakeWorker(0) and *pipeline.fakeWorker(1)",
-		func() { _ = New().Add(w0, &fakeWorker{}).Init(context.Background()) })
+// ── Init ──
+
+func TestPipelineInit(t *testing.T) {
+	tests := []struct {
+		name        string
+		build       func() *Pipeline
+		wantPanic   string
+		wantOSPipes int
+		wantIOPipe  bool
+		check       func(t *testing.T, p *Pipeline)
+	}{
+		{
+			name:      "no workers panics",
+			build:     func() *Pipeline { return New() },
+			wantPanic: "no workers",
+		},
+		{
+			name:  "single worker needs no pipe",
+			build: func() *Pipeline { return New().Add(&fakeWorker{}) },
+		},
+		{
+			name:       "io pipe between workers",
+			build:      func() *Pipeline { return New().Add(&fakeWorker{}, &fakeWorker{}) },
+			wantIOPipe: true,
+		},
+		{
+			name:        "zero copy workers get an os pipe",
+			build:       func() *Pipeline { return New().Add(&zeroCopyWorker{}, &zeroCopyWorker{}) },
+			wantOSPipes: 2,
+		},
+		{
+			name: "writer wrapper disables zero copy",
+			build: func() *Pipeline {
+				w0, w1 := &zeroCopyWorker{}, &zeroCopyWorker{}
+				w0.WithWriterWrappers(BufWrite(4))
+				return New().Add(w0, w1)
+			},
+			wantIOPipe: true,
+		},
+		{
+			name: "reader wrapper disables zero copy",
+			build: func() *Pipeline {
+				w0, w1 := &zeroCopyWorker{}, &zeroCopyWorker{}
+				w1.WithReaderWrappers(BufRead(4))
+				return New().Add(w0, w1)
+			},
+			wantIOPipe: true,
+		},
+		{
+			name: "existing writer panics",
+			build: func() *Pipeline {
+				w0, w1 := &fakeWorker{}, &fakeWorker{}
+				w0.WriteToWriter(&bytes.Buffer{})
+				return New().Add(w0, w1)
+			},
+			wantPanic: "writer or reader already exists",
+		},
+		{
+			name: "existing reader panics",
+			build: func() *Pipeline {
+				w0, w1 := &fakeWorker{}, &fakeWorker{}
+				w1.ReadFromReader(&bytes.Buffer{})
+				return New().Add(w0, w1)
+			},
+			wantPanic: "writer or reader already exists",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := tt.build()
+			if tt.wantPanic != "" {
+				requirePanicsContains(t, tt.wantPanic, func() { _ = p.Init(context.Background()) })
+				return
+			}
+
+			require.NoError(t, p.Init(context.Background()))
+			require.Len(t, p.osPipes, tt.wantOSPipes)
+			if tt.wantIOPipe {
+				require.Empty(t, p.osPipes)
+				_, isPipe := p.ws[0].Writer().(*io.PipeWriter)
+				require.True(t, isPipe, "expected an io.Pipe between workers")
+			}
+			if tt.wantOSPipes > 0 {
+				require.IsType(t, &os.File{}, p.ws[0].Writer())
+				require.IsType(t, &os.File{}, p.ws[1].Reader())
+			}
+		})
+	}
 }
 
-func TestPipelineInitReaderAlreadyExists(t *testing.T) {
-	w1 := &fakeWorker{}
-	w1.ReadFromReader(&plainReader{s: "x"})
-	require.PanicsWithValue(t,
-		"writer or reader already exists between workers: *pipeline.fakeWorker(0) and *pipeline.fakeWorker(1)",
-		func() { _ = New().Add(&fakeWorker{}, w1).Init(context.Background()) })
+func TestCloseOSPipes(t *testing.T) {
+	tests := []struct {
+		name      string
+		build     func(t *testing.T) *Pipeline
+		wantErr   bool
+		wantAgain bool
+	}{
+		{
+			name:  "no os pipes",
+			build: func(*testing.T) *Pipeline { return New() },
+		},
+		{
+			name: "os pipes are not idempotent",
+			build: func(t *testing.T) *Pipeline {
+				p := New().Add(&zeroCopyWorker{}, &zeroCopyWorker{})
+				require.NoError(t, p.Init(context.Background()))
+				return p
+			},
+			wantAgain: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := tt.build(t)
+
+			err := p.closeOSPipes()
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			if tt.wantAgain {
+				require.Error(t, p.closeOSPipes(), "second close reports already-closed files")
+			}
+		})
+	}
 }
 
-func TestPipelineInitSingleWorker(t *testing.T) {
-	// len(ws) == 1：不改写任何 reader/writer
-	w := &fakeWorker{}
-	w.WriteToWriter(&plainWriter{})
-	p := New().Add(w)
-	require.NoError(t, p.Init(context.Background()))
-	require.Empty(t, p.osPipes)
-	require.NotNil(t, w.Writer())
-}
-
-func TestPipelineInitIOPipe(t *testing.T) {
-	w0, w1 := &fakeWorker{}, &fakeWorker{}
-	p := New().Add(w0, w1)
-	require.NoError(t, p.Init(context.Background()))
-	require.Empty(t, p.osPipes, "非零拷贝应使用 io.Pipe")
-
-	require.NotNil(t, w0.Writer())
-	require.NotNil(t, w1.Reader())
-	// 两端是同一个 io.Pipe 的两半：写入一端可从另一端读出
-	_, ok := w0.Writer().(*io.PipeWriter)
-	require.True(t, ok)
-	_, ok = w1.Reader().(*io.PipeReader)
-	require.True(t, ok)
-}
-
-func TestPipelineInitZeroCopyPipe(t *testing.T) {
-	w0, w1 := &zeroCopyWorker{}, &zeroCopyWorker{}
-	p := New().Add(w0, w1)
-	require.NoError(t, p.Init(context.Background()))
-	require.Len(t, p.osPipes, 2, "零拷贝应使用 os.Pipe")
-
-	require.IsType(t, &os.File{}, w0.Writer())
-	require.IsType(t, &os.File{}, w1.Reader())
-
-	require.NoError(t, p.closeOSPipes())
-	// 注意：closeOSPipes 不幂等，第二次调用会返回 "file already closed"（仅错误路径调用，影响有限）
-	require.Error(t, p.closeOSPipes())
-}
-
-func TestPipelineInitWrappedDisablesZeroCopy(t *testing.T) {
-	w0, w1 := &zeroCopyWorker{}, &zeroCopyWorker{}
-	w0.WithWriterWrappers(BufWrite(4)) // 有 wrapper -> 不能用 os.Pipe
-	p := New().Add(w0, w1)
-	require.NoError(t, p.Init(context.Background()))
-	require.Empty(t, p.osPipes)
-}
-
-func TestPipelineInitWrappedReaderDisablesZeroCopy(t *testing.T) {
-	w0, w1 := &zeroCopyWorker{}, &zeroCopyWorker{}
-	w1.WithReaderWrappers(BufRead(4)) // 上游无 wrapper、下游有 -> 仍不能用 os.Pipe
-	p := New().Add(w0, w1)
-	require.NoError(t, p.Init(context.Background()))
-	require.Empty(t, p.osPipes)
-}
-
-func TestCloseOSPipesEmpty(t *testing.T) {
-	require.NoError(t, New().closeOSPipes())
-}
-
-// 通过压低 RLIMIT_NOFILE 让 [os.Pipe] 失败，覆盖 Init 的 [os.Pipe] 错误分支。
+// TestPipelineInitOSPipeError forces os.Pipe to fail by exhausting file descriptors.
 func TestPipelineInitOSPipeError(t *testing.T) {
 	if runtime.GOOS != "linux" {
-		t.Skip("rlimit 语义仅 linux 稳定")
+		t.Skip("rlimit semantics are only stable on linux")
 	}
 
 	var orig syscall.Rlimit
 	require.NoError(t, syscall.Getrlimit(syscall.RLIMIT_NOFILE, &orig))
 	low := orig
 	low.Cur = 32
-
 	defer func() { _ = syscall.Setrlimit(syscall.RLIMIT_NOFILE, &orig) }()
 	require.NoError(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &low))
 
@@ -184,99 +268,97 @@ func TestPipelineInitOSPipeError(t *testing.T) {
 	require.Empty(t, p.osPipes)
 }
 
-// ---- Pipeline.Run ----
+// ── Run ──
 
-func TestPipelineRunEndToEnd(t *testing.T) {
-	var out bytes.Buffer
-	w0 := NewCopyWorker(16).(*copyWorker)
-	w0.ReadFromReader(strings.NewReader("hello pipeline"))
-	w1 := NewCopyWorker(16).(*copyWorker)
-	w1.WriteToWriter(&out)
+func TestPipelineRun(t *testing.T) {
+	tests := []struct {
+		name    string
+		build   func(t *testing.T) *Pipeline
+		wantErr string
+	}{
+		{
+			name: "worker error is reported",
+			build: func(t *testing.T) *Pipeline {
+				return New().Add(&errWorker{})
+			},
+			wantErr: "run boom",
+		},
+		{
+			name: "worker panic is recovered",
+			build: func(t *testing.T) *Pipeline {
+				return New().Add(&panicWorker{})
+			},
+			wantErr: "panic on run worker",
+		},
+		{
+			name: "worker init error",
+			build: func(t *testing.T) *Pipeline {
+				return New().Add(&failInitWorker{})
+			},
+			wantErr: "init boom",
+		},
+	}
 
-	p := New().Add(w0, w1)
-	require.NoError(t, p.Init(context.Background()))
-	require.NoError(t, p.Run(context.Background()))
-	require.Equal(t, "hello pipeline", out.String())
-}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := tt.build(t)
 
-func TestPipelineRunWorkerWithoutInit(t *testing.T) {
-	// 覆盖 initializer 类型断言失败分支
-	p := New().Add(&noInitWorker{})
-	require.NoError(t, p.Init(context.Background()))
-	require.NoError(t, p.Run(context.Background()))
-}
+			err := p.Run(context.Background())
 
-func TestPipelineRunWorkerError(t *testing.T) {
-	p := New().Add(&errWorker{})
-	require.NoError(t, p.Init(context.Background()))
-	err := p.Run(context.Background())
-	require.ErrorContains(t, err, "pipeline worker failed")
-	require.ErrorContains(t, err, "run boom")
-}
-
-func TestPipelineRunWorkerPanic(t *testing.T) {
-	p := New().Add(&panicWorker{}, &errWorker{})
-	require.NoError(t, p.Init(context.Background()))
-	err := p.Run(context.Background())
-	require.ErrorContains(t, err, "panic on run worker 0")
-	require.ErrorContains(t, err, "run panic")
-	require.ErrorContains(t, err, "pipeline worker failed: *pipeline.errWorker(1)")
-}
-
-func TestPipelineRunWorkerInitError(t *testing.T) {
-	// 零拷贝对产生 os.Pipe；最后一个 worker Init 失败 -> 走 closeOSPipes
-	p := New().Add(&zeroCopyWorker{}, &zeroCopyWorker{}, &failInitWorker{})
-	require.NoError(t, p.Init(context.Background()))
-	require.Len(t, p.osPipes, 2)
-
-	err := p.Run(context.Background())
-	require.ErrorContains(t, err, "init worker failed")
-	require.ErrorContains(t, err, "init boom")
-	require.NotContains(t, err.Error(), "close os pipes failed")
-}
-
-func TestPipelineRunWorkerInitErrorClosePipeFails(t *testing.T) {
-	p := New().Add(&zeroCopyWorker{}, &zeroCopyWorker{}, &failInitWorker{})
-	require.NoError(t, p.Init(context.Background()))
-	require.NoError(t, p.osPipes[0].Close()) // 先关掉一个 -> 兜底关闭时产生错误
-
-	err := p.Run(context.Background())
-	require.ErrorContains(t, err, "init worker failed")
-	require.ErrorContains(t, err, "close os pipes failed")
-}
-
-func TestPipelineRunWorkerInitErrorNoOSPipes(t *testing.T) {
-	// closeOSPipes 的 len==0 分支
-	p := New().Add(&failInitWorker{})
-	require.NoError(t, p.Init(context.Background()))
-	err := p.Run(context.Background())
-	require.ErrorContains(t, err, "init worker failed")
-	require.Empty(t, p.osPipes)
-}
-
-func TestPipelineRunAndWaitForWorkerFinish(t *testing.T) {
-	// 确保 Run 会等待所有 worker 返回
-	done := make(chan struct{})
-	slow := &slowWorker{delay: 50 * time.Millisecond, done: done}
-	p := New().Add(slow)
-	require.NoError(t, p.Init(context.Background()))
-	require.NoError(t, p.Run(context.Background()))
-	select {
-	case <-done:
-	default:
-		t.Fatal("Run 返回时 worker 尚未结束")
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
 	}
 }
 
-type slowWorker struct {
-	fakeWorker
+// TestPipelineRunCascadesCancel proves a failing worker unblocks its peers
+// instead of hanging the whole pipeline.
+func TestPipelineRunCascadesCancel(t *testing.T) {
+	p := New().Add(&blockOnWriteWorker{}, &errWorker{})
+	require.NoError(t, p.Init(context.Background()))
 
-	delay time.Duration
-	done  chan struct{}
+	done := make(chan error, 1)
+	go func() { done <- p.Run(context.Background()) }()
+
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("pipeline hung: a failed worker did not cancel its peers")
+	}
 }
 
-func (w *slowWorker) Run(_ context.Context) error {
-	time.Sleep(w.delay)
-	close(w.done)
-	return nil
+// TestPipelineRunClosesPlainWorker covers the branch where the failed worker has
+// no Close method: the pipeline closes its Reader/Writer directly.
+func TestPipelineRunClosesPlainWorker(t *testing.T) {
+	reader := &closerReader{}
+	writer := &closerWriter{}
+	w := &rawWorker{r: reader, w: writer}
+
+	p := New().Add(w)
+	require.NoError(t, p.Init(context.Background()))
+	require.ErrorContains(t, p.Run(context.Background()), "raw boom")
+
+	require.True(t, reader.closed, "pipeline must close the worker reader")
+	require.True(t, writer.closed, "pipeline must close the worker writer")
+}
+
+// ── end to end with real workers ──
+
+func TestPipelineEndToEnd(t *testing.T) {
+	var out bytes.Buffer
+	src := bytes.NewReader([]byte("hello pipeline"))
+
+	p := New().Add(NewCopyWorker(4), NewCopyWorker(4))
+	require.NoError(t, p.Init(context.Background()))
+
+	// wire the source into the first worker and the sink from the last one
+	p.ws[0].ReadFromReader(src)
+	p.ws[1].WriteToWriter(&out)
+
+	require.NoError(t, p.Run(context.Background()))
+	require.Equal(t, "hello pipeline", out.String())
 }

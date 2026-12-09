@@ -25,6 +25,10 @@ type Worker interface {
 	SupportZeroCopy() bool
 }
 
+type workerCloser interface {
+	Close(force bool) error
+}
+
 type BaseWorker struct {
 	r io.Reader
 	w io.Writer
@@ -36,23 +40,18 @@ type BaseWorker struct {
 	wwrappers []WriterWrapFunc
 	rwrappers []ReaderWrapFunc
 
-	forceCloseOnce func() error
-	closeOnce      func() error
+	rawReaderOnce sync.Once
+	rawReaderErr  error
+	rawWriterOnce sync.Once
+	rawWriterErr  error
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (wk *BaseWorker) Init(ctx context.Context) error {
 	wk.wrapWriters()
 	wk.wrapReaders()
-
-	wk.forceCloseOnce = sync.OnceValue(func() error {
-		return errors.Join(closeReaders(wk.rs), closeWriters(wk.ws))
-	})
-	wk.closeOnce = sync.OnceValue(func() error {
-		ws := slices.Clone(wk.ws)
-		slices.Reverse(ws)
-		return errors.Join(closeReaders(wk.rs), closeWriters(ws))
-	})
-
 	return nil
 }
 
@@ -60,12 +59,71 @@ func (wk *BaseWorker) Run(ctx context.Context) error {
 	panic("not implemented")
 }
 
-func (wk *BaseWorker) Close(force bool) error {
-	if force {
-		return wk.forceCloseOnce()
-	}
+func (wk *BaseWorker) abort() {
+	_ = wk.closeRawReader(true)
+	_ = wk.closeRawWriter(true)
+}
 
-	return wk.closeOnce()
+func (wk *BaseWorker) Close(force bool) error {
+	wk.closeOnce.Do(func() {
+		if force {
+			var outerRs []io.Reader
+			if len(wk.rs) > 1 {
+				outerRs = wk.rs[1:]
+			}
+			var outerWs []io.Writer
+			if len(wk.ws) > 1 {
+				outerWs = wk.ws[1:]
+			}
+			wk.closeErr = errors.Join(
+				wk.closeRawReader(true),
+				wk.closeRawWriter(true),
+				closeReaders(outerRs, true),
+				closeWriters(outerWs, true),
+			)
+			return
+		}
+
+		var outerRs []io.Reader
+		if len(wk.rs) > 1 {
+			outerRs = slices.Clone(wk.rs[1:])
+			slices.Reverse(outerRs)
+		}
+		var outerWs []io.Writer
+		if len(wk.ws) > 1 {
+			outerWs = slices.Clone(wk.ws[1:])
+			slices.Reverse(outerWs)
+		}
+		wk.closeErr = errors.Join(
+			closeReaders(outerRs, false),
+			wk.closeRawReader(false),
+			closeWriters(outerWs, false),
+			wk.closeRawWriter(false),
+		)
+	})
+	return wk.closeErr
+}
+
+func (wk *BaseWorker) closeRawReader(force bool) error {
+	wk.rawReaderOnce.Do(func() {
+		if len(wk.rs) > 0 {
+			wk.rawReaderErr = closeReader(wk.rs[0], force)
+		} else if wk.r != nil {
+			wk.rawReaderErr = closeReader(wk.r, force)
+		}
+	})
+	return wk.rawReaderErr
+}
+
+func (wk *BaseWorker) closeRawWriter(force bool) error {
+	wk.rawWriterOnce.Do(func() {
+		if len(wk.ws) > 0 {
+			wk.rawWriterErr = closeWriter(wk.ws[0], force)
+		} else if wk.w != nil {
+			wk.rawWriterErr = closeWriter(wk.w, force)
+		}
+	})
+	return wk.rawWriterErr
 }
 
 type flusher interface {
@@ -76,10 +134,10 @@ type flusher2 interface {
 	Flush()
 }
 
-func closeWriters(ws []io.Writer) error {
+func closeWriters(ws []io.Writer, force bool) error {
 	allErr := make([]error, 0, len(ws))
 	for _, w := range ws {
-		err := closeWriter(w)
+		err := closeWriter(w, force)
 		if err != nil {
 			allErr = append(allErr, err)
 		}
@@ -87,10 +145,10 @@ func closeWriters(ws []io.Writer) error {
 	return errors.Join(allErr...)
 }
 
-func closeReaders(rs []io.Reader) error {
+func closeReaders(rs []io.Reader, force bool) error {
 	allErr := make([]error, 0, len(rs))
 	for _, r := range rs {
-		err := closeReader(r)
+		err := closeReader(r, force)
 		if err != nil {
 			allErr = append(allErr, err)
 		}
@@ -98,7 +156,7 @@ func closeReaders(rs []io.Reader) error {
 	return errors.Join(allErr...)
 }
 
-func closeWriter(w io.Writer) (err error) {
+func closeWriter(w io.Writer, force bool) (err error) {
 	defer func() {
 		p := recover()
 		if p != nil {
@@ -107,24 +165,30 @@ func closeWriter(w io.Writer) (err error) {
 	}()
 
 	switch c := w.(type) {
+	case sideCloser:
+		return c.closeSides(force)
 	case io.Closer:
 		e := c.Close()
 		if e != nil {
 			err = errs.Wrapf(e, "close writer failed: %T", w)
 		}
 	case flusher:
-		e := c.Flush()
-		if e != nil {
-			err = errs.Wrapf(e, "flush writer failed: %T", w)
+		if !force {
+			e := c.Flush()
+			if e != nil {
+				err = errs.Wrapf(e, "flush writer failed: %T", w)
+			}
 		}
 	case flusher2:
-		c.Flush()
+		if !force {
+			c.Flush()
+		}
 	}
 
 	return err
 }
 
-func closeReader(r io.Reader) (err error) {
+func closeReader(r io.Reader, force bool) (err error) {
 	defer func() {
 		p := recover()
 		if p != nil {
@@ -132,7 +196,10 @@ func closeReader(r io.Reader) (err error) {
 		}
 	}()
 
-	if c, ok := r.(io.Closer); ok {
+	switch c := r.(type) {
+	case sideCloser:
+		return c.closeSides(force)
+	case io.Closer:
 		e := c.Close()
 		if e != nil {
 			err = errs.Wrapf(e, "close reader failed: %T", r)

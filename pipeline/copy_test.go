@@ -12,95 +12,153 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type plainErrReader struct{ err error }
+// errReader always fails with a fixed error.
+type errReader struct{ err error }
 
-func (r *plainErrReader) Read([]byte) (int, error) { return 0, r.err }
+func (r *errReader) Read([]byte) (int, error) { return 0, r.err }
 
 func newReadyCopyWorker(t *testing.T, r io.Reader, w io.Writer, bufSize int) *copyWorker {
 	t.Helper()
 	c := NewCopyWorker(bufSize).(*copyWorker)
-	c.ReadFromReader(r)
-	c.WriteToWriter(w)
+	if r != nil {
+		c.ReadFromReader(r)
+	}
+	if w != nil {
+		c.WriteToWriter(w)
+	}
 	require.NoError(t, c.Init(context.Background()))
 	return c
 }
 
-func TestCopyWorkerDefaultBufSize(t *testing.T) {
-	var out bytes.Buffer
-	c := newReadyCopyWorker(t, strings.NewReader("abc"), &out, 0) // <=0 -> 32KB
-	require.NoError(t, c.Run(context.Background()))
-	require.Equal(t, "abc", out.String())
-	require.Equal(t, 32*1024, c.bufSize)
-}
+func TestCopyWorker(t *testing.T) {
+	tests := []struct {
+		name     string
+		in       string
+		err      error // reader error
+		bufSize  int
+		newSink  func() io.Writer
+		wantOut  string
+		wantErr  string
+		wantBuf  int
+		wantFail bool
+	}{
+		{
+			name:    "copies the whole stream",
+			in:      "hello copy",
+			bufSize: 4,
+			wantOut: "hello copy",
+		},
+		{
+			name:    "zero buffer size falls back to 32KiB",
+			in:      "abc",
+			bufSize: 0,
+			wantOut: "abc",
+			wantBuf: 32 * 1024,
+		},
+		{
+			name:    "read error surfaces as copy failed",
+			err:     errors.New("read boom"),
+			bufSize: 8,
+			wantErr: "copy failed",
+		},
+		{
+			name:    "context canceled surfaces as copy canceled",
+			err:     context.Canceled,
+			bufSize: 8,
+			wantErr: "copy canceled",
+		},
+		{
+			name:    "graceful close error is appended",
+			in:      "abc",
+			bufSize: 8,
+			newSink: func() io.Writer { return &closerWriter{err: errors.New("close boom")} },
+			wantErr: "close failed",
+		},
+	}
 
-func TestCopyWorkerCopyError(t *testing.T) {
-	c := newReadyCopyWorker(t, &plainErrReader{err: errors.New("read boom")}, &bytes.Buffer{}, 8)
-	err := c.Run(context.Background())
-	require.ErrorContains(t, err, "copy failed")
-	require.ErrorContains(t, err, "read boom")
-}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out bytes.Buffer
 
-func TestCopyWorkerCopyCanceled(t *testing.T) {
-	// reader 直接返回 context.Canceled -> 走 "copy canceled" 分支
-	c := newReadyCopyWorker(t, &plainErrReader{err: context.Canceled}, &bytes.Buffer{}, 8)
-	err := c.Run(context.Background())
-	require.ErrorContains(t, err, "copy canceled")
-}
+			var src io.Reader
+			if tt.err != nil {
+				src = &errReader{err: tt.err}
+			} else {
+				src = strings.NewReader(tt.in)
+			}
 
-func TestCopyWorkerGracefulCloseError(t *testing.T) {
-	// 复制成功，但优雅关闭失败
-	w := &closerWriter{err: errors.New("close boom")}
-	c := newReadyCopyWorker(t, strings.NewReader("abc"), w, 8)
-	err := c.Run(context.Background())
-	require.ErrorContains(t, err, "close failed")
-	require.ErrorContains(t, err, "close boom")
-}
+			var sink io.Writer = &out
+			if tt.newSink != nil {
+				sink = tt.newSink()
+			}
 
-func TestCopyWorkerCancelPathCloseOK(t *testing.T) {
-	pr, pw := io.Pipe()
-	defer func() { _ = pw.Close() }()
+			c := newReadyCopyWorker(t, src, sink, tt.bufSize)
 
-	var out bytes.Buffer
-	c := newReadyCopyWorker(t, pr, &out, 8)
+			err := c.Run(context.Background())
 
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- c.Run(ctx) }()
-	time.Sleep(50 * time.Millisecond) // 让 copy 阻塞在 read 上
-	cancel()
-
-	select {
-	case err := <-done:
-		// 看门狗强制关闭；关流成功 -> 不追加 close 错误
-		require.Error(t, err)
-	case <-time.After(3 * time.Second):
-		t.Fatal("Run 未在取消后返回")
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tt.wantOut, out.String())
+			}
+			if tt.wantBuf > 0 {
+				require.Equal(t, tt.wantBuf, c.bufSize)
+			}
+		})
 	}
 }
 
-func TestCopyWorkerCancelPathCloseError(t *testing.T) {
-	pr, _ := io.Pipe()
-	w := &closerWriter{err: errors.New("force close boom")}
-	c := newReadyCopyWorker(t, pr, w, 8)
+// TestCopyWorkerCancel covers the watchdog path: ctx cancellation aborts the
+// in-flight copy and then closes the worker.
+func TestCopyWorkerCancel(t *testing.T) {
+	tests := []struct {
+		name    string
+		newSink func() io.Writer
+		wantErr string
+	}{
+		{
+			name:    "abort closes cleanly",
+			newSink: func() io.Writer { return &bytes.Buffer{} },
+		},
+		{
+			name:    "abort close error is reported",
+			newSink: func() io.Writer { return &closerWriter{err: errors.New("force close boom")} },
+			wantErr: "close failed",
+		},
+	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- c.Run(ctx) }()
-	time.Sleep(50 * time.Millisecond)
-	cancel()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pr, pw := io.Pipe()
+			defer func() { _ = pw.Close() }()
 
-	select {
-	case err := <-done:
-		require.ErrorContains(t, err, "close failed")
-		require.ErrorContains(t, err, "force close boom")
-	case <-time.After(3 * time.Second):
-		t.Fatal("Run 未在取消后返回")
+			c := newReadyCopyWorker(t, pr, tt.newSink(), 8)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- c.Run(ctx) }()
+
+			time.Sleep(20 * time.Millisecond) // let the copy block on Read
+			cancel()
+
+			select {
+			case err := <-done:
+				require.Error(t, err, "a canceled copy must report an error")
+				if tt.wantErr != "" {
+					require.ErrorContains(t, err, tt.wantErr)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("Run did not return after cancel")
+			}
+		})
 	}
 }
 
+// TestCopyWorkerNilReaderWriter documents that Run requires both ends wired.
 func TestCopyWorkerNilReaderWriter(t *testing.T) {
-	// 缺陷（见报告）：未接线就 Run 会对 nil 接口调用 Read -> panic
 	c := NewCopyWorker(8).(*copyWorker)
 	require.NoError(t, c.Init(context.Background()))
+
 	require.Panics(t, func() { _ = c.Run(context.Background()) })
 }

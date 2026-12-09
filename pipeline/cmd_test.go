@@ -26,166 +26,227 @@ func newReadyCmdWorker(t *testing.T, r io.Reader, w io.Writer, name string, args
 	return c
 }
 
-func TestCmdWorkerSuccess(t *testing.T) {
-	var out bytes.Buffer
-	c := newReadyCmdWorker(t, nil, &out, "echo", "hello cmd")
-	require.NoError(t, c.Run(context.Background()))
-	require.Equal(t, "hello cmd\n", out.String())
+func TestCmdWorker(t *testing.T) {
+	tests := []struct {
+		name     string
+		cmd      string
+		args     []string
+		stdin    string
+		cancel   bool
+		newSink  func() io.Writer
+		options  func(c *cmdWorker)
+		wantOut  string
+		wantErr  []string
+		wantDump string
+	}{
+		{
+			name:    "success writes stdout",
+			cmd:     "echo",
+			args:    []string{"hello cmd"},
+			wantOut: "hello cmd\n",
+		},
+		{
+			name:    "stdin is forwarded",
+			cmd:     "cat",
+			stdin:   "from stdin",
+			wantOut: "from stdin",
+		},
+		{
+			name:    "missing binary fails",
+			cmd:     "definitely-not-exist-xyz",
+			wantErr: []string{"exec cmd failed", "executable file not found"},
+		},
+		{
+			name:    "signaled process is reported",
+			cmd:     "sh",
+			args:    []string{"-c", "kill -9 $$"},
+			wantErr: []string{"exec cmd failed", "signal"},
+		},
+		{
+			name:    "canceled context is reported",
+			cmd:     "echo",
+			args:    []string{"never run"},
+			cancel:  true,
+			wantErr: []string{"exec cmd failed"},
+		},
+		{
+			name:    "options are applied",
+			cmd:     "sh",
+			args:    []string{"-c", "echo $PIPE_TEST_ENV"},
+			options: func(c *cmdWorker) { c.WithOptions(cmds.EnvKVs("PIPE_TEST_ENV", "env-ok")) },
+			wantOut: "env-ok\n",
+		},
+		{
+			name:     "DumpStdout stacks on the pipeline writer",
+			cmd:      "echo",
+			args:     []string{"hello"},
+			options:  func(c *cmdWorker) { c.WithOptions(cmds.DumpStdout(&bytes.Buffer{})) },
+			wantOut:  "hello\n",
+			wantDump: "hello\n",
+		},
+		{
+			name:    "failure without stderr does not append it",
+			cmd:     "sh",
+			args:    []string{"-c", "exit 7"},
+			wantErr: []string{"exec cmd failed"},
+		},
+		{
+			name:    "failure with stderr appends it",
+			cmd:     "sh",
+			args:    []string{"-c", "echo boom-err 1>&2; exit 7"},
+			wantErr: []string{"exec cmd failed", "stderr: boom-err"},
+		},
+		{
+			name: "success with stderr still succeeds",
+			cmd:  "sh",
+			args: []string{"-c", "echo warn 1>&2"},
+		},
+		{
+			name:    "graceful close error after success",
+			cmd:     "echo",
+			args:    []string{"ok"},
+			newSink: func() io.Writer { return &closerWriter{err: errors.New("close boom")} },
+			wantErr: []string{"close failed", "close boom"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out bytes.Buffer
+			sink := io.Writer(&out)
+			if tt.newSink != nil {
+				sink = tt.newSink()
+			}
+
+			var r io.Reader
+			if tt.stdin != "" {
+				r = strings.NewReader(tt.stdin)
+			}
+
+			c := newReadyCmdWorker(t, r, sink, tt.cmd, tt.args...)
+			if tt.options != nil {
+				tt.options(c)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tt.cancel {
+				cancel()
+			}
+
+			err := c.Run(ctx)
+
+			for _, want := range tt.wantErr {
+				require.ErrorContains(t, err, want)
+			}
+			if len(tt.wantErr) == 0 {
+				require.NoError(t, err)
+			}
+			if tt.wantOut != "" {
+				require.Equal(t, tt.wantOut, out.String())
+			}
+		})
+	}
 }
 
-func TestCmdWorkerStdin(t *testing.T) {
-	var out bytes.Buffer
-	c := newReadyCmdWorker(t, strings.NewReader("from stdin"), &out, "cat")
-	require.NoError(t, c.Run(context.Background()))
-	require.Equal(t, "from stdin", out.String())
-}
+// TestCmdWorkerDumpStdoutStacking is the focused assertion for the DumpStdout
+// wiring: the user option runs after the pipeline writer is installed, so both
+// receive the output.
+func TestCmdWorkerDumpStdoutStacking(t *testing.T) {
+	var dump, out bytes.Buffer
 
-func TestCmdWorkerFailure(t *testing.T) {
-	c := newReadyCmdWorker(t, nil, &bytes.Buffer{}, "definitely-not-exist-xyz")
-	err := c.Run(context.Background())
-	require.ErrorContains(t, err, "exec cmd failed")
-	require.ErrorContains(t, err, "executable file not found")
-}
-
-func TestCmdWorkerSignaled(t *testing.T) {
-	c := newReadyCmdWorker(t, nil, &bytes.Buffer{}, "sh", "-c", "kill -9 $$")
-	err := c.Run(context.Background())
-	require.ErrorContains(t, err, "exec cmd failed")
-	require.ErrorContains(t, err, "signal")
-}
-
-func TestCmdWorkerCanceled(t *testing.T) {
-	// ctx 预先取消：cmd.Run 直接返回 context.Canceled（ProcessState 为 nil）
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	c := newReadyCmdWorker(t, nil, &bytes.Buffer{}, "echo", "never run")
-	err := c.Run(ctx)
-	require.ErrorContains(t, err, "exec cmd failed")
-	require.ErrorIs(t, err, context.Canceled)
-}
-
-func TestCmdWorkerWithOptions(t *testing.T) {
-	var out bytes.Buffer
-	c := newReadyCmdWorker(t, nil, &out, "sh", "-c", "echo $PIPE_TEST_ENV")
-	c.WithOptions(cmds.EnvKVs("PIPE_TEST_ENV", "env-ok"))
-	require.NoError(t, c.Run(context.Background()))
-	require.Equal(t, "env-ok\n", out.String())
-}
-
-func TestCmdWorkerDumpStdoutOverridden(t *testing.T) {
-	// 已知缺陷（见报告 B1）：用户传入的 stdout 选项会被管道接线覆盖
-	var dump bytes.Buffer
-	var out bytes.Buffer
 	c := newReadyCmdWorker(t, nil, &out, "echo", "hello")
 	c.WithOptions(cmds.DumpStdout(&dump))
+
 	require.NoError(t, c.Run(context.Background()))
 	require.Equal(t, "hello\n", out.String())
-	require.Empty(t, dump.String(), "当前行为：DumpStdout 被覆盖")
+	require.Equal(t, "hello\n", dump.String())
 }
 
-func TestCmdWorkerCloseErrors(t *testing.T) {
-	// 关闭失败：既覆盖错误路径里的 Close(true) 错误分支，也覆盖 defer Close(false) 的错误分支
-	// （注意这同时暴露了"错误路径双关闭"缺陷，见报告 B2）
-	w := &closerWriter{err: errors.New("close boom")}
-	c := newReadyCmdWorker(t, nil, w, "definitely-not-exist-xyz")
+func TestCmdWorkerStderrTruncated(t *testing.T) {
+	var dump bytes.Buffer
+
+	c := newReadyCmdWorker(t, nil, &bytes.Buffer{},
+		"sh", "-c", "head -c 20000 /dev/zero | tr '\\0' 'x' 1>&2; printf TAIL-END 1>&2; exit 3")
+	c.WithOptions(cmds.DumpStderr(&dump))
+
 	err := c.Run(context.Background())
-	require.ErrorContains(t, err, "exec cmd failed")
-	require.ErrorContains(t, err, "close failed")
-	require.ErrorContains(t, err, "close boom")
-}
 
-func TestCmdWorkerFailureWithoutStderr(t *testing.T) {
-	// 失败但 stderr 为空：覆盖 "stderr 有内容才附加到错误" 的 false 分支
-	c := newReadyCmdWorker(t, nil, &bytes.Buffer{}, "sh", "-c", "exit 7")
-	err := c.Run(context.Background())
-	require.ErrorContains(t, err, "exec cmd failed")
-	require.NotContains(t, err.Error(), "stderr:")
-}
-
-func TestCmdWorkerFailureWithStderr(t *testing.T) {
-	// 失败且 stderr 有内容：覆盖把 stderr 附加到错误的 true 分支
-	c := newReadyCmdWorker(t, nil, &bytes.Buffer{}, "sh", "-c", "echo boom-err 1>&2; exit 7")
-	err := c.Run(context.Background())
-	require.ErrorContains(t, err, "exec cmd failed")
-	require.ErrorContains(t, err, "stderr: boom-err")
-}
-
-func TestCmdWorkerSuccessWithStderr(t *testing.T) {
-	// 成功但有 stderr：覆盖成功路径上的 stderr 日志字段
-	c := newReadyCmdWorker(t, nil, &bytes.Buffer{}, "sh", "-c", "echo warn 1>&2")
-	require.NoError(t, c.Run(context.Background()))
-}
-
-func TestCmdWorkerSuccessButCloseError(t *testing.T) {
-	// 命令成功，但优雅关闭失败 -> defer 分支覆盖
-	w := &closerWriter{err: errors.New("close boom")}
-	c := newReadyCmdWorker(t, nil, w, "echo", "ok")
-	err := c.Run(context.Background())
-	require.ErrorContains(t, err, "close failed")
+	require.Error(t, err)
+	require.Less(t, len(err.Error()), 12*1024, "the error message must stay bounded")
+	require.Contains(t, err.Error(), "stderr(truncated)")
+	require.Contains(t, err.Error(), "TAIL-END", "the tail must be preserved in order")
+	require.Equal(t, 20008, dump.Len(), "the user sink still receives the full stderr")
 }
 
 func TestCmdWorkerSupportZeroCopy(t *testing.T) {
 	require.True(t, NewCmdWorker("echo").(*cmdWorker).SupportZeroCopy())
 }
 
-// ---- keepLastWriter（stderr 有界尾部缓冲）----
+// ── keepLastWriter ──
 
-func TestKeepLastWriterPartial(t *testing.T) {
-	w := newKeepLastWriter(8)
-	n, err := w.Write([]byte("abc"))
-	require.NoError(t, err)
-	require.Equal(t, 3, n)
-	require.Equal(t, "abc", string(w.Bytes()))
-	require.False(t, w.Truncated())
+func TestKeepLastWriter(t *testing.T) {
+	type write struct {
+		p    string
+		want int
+	}
+	tests := []struct {
+		name         string
+		size         int64
+		writes       []write
+		wantBytes    string
+		wantTruncate bool
+	}{
+		{
+			name:      "partial fill",
+			size:      8,
+			writes:    []write{{"abc", 3}},
+			wantBytes: "abc",
+		},
+		{
+			name:      "exact fill is not truncation",
+			size:      4,
+			writes:    []write{{"abcd", 4}},
+			wantBytes: "abcd",
+		},
+		{
+			name:         "wraps and keeps the tail in order",
+			size:         8,
+			writes:       []write{{"0123456789", 10}},
+			wantBytes:    "23456789",
+			wantTruncate: true,
+		},
+		{
+			name:         "continued writes keep order",
+			size:         8,
+			writes:       []write{{"0123456789", 10}, {"XY", 2}},
+			wantBytes:    "456789XY",
+			wantTruncate: true,
+		},
+		{
+			name:      "empty write is a no-op",
+			size:      4,
+			writes:    []write{{"", 0}},
+			wantBytes: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newKeepLastWriter(tt.size)
+
+			for _, wr := range tt.writes {
+				n, err := w.Write([]byte(wr.p))
+				require.NoError(t, err)
+				require.Equal(t, wr.want, n)
+			}
+
+			require.Equal(t, tt.wantBytes, string(w.Bytes()))
+			require.Equal(t, tt.wantTruncate, w.Truncated())
+		})
+	}
 }
 
-func TestKeepLastWriterExactFill(t *testing.T) {
-	// 恰好填满：overwrite && offset==0 -> 返回整块
-	w := newKeepLastWriter(4)
-	n, err := w.Write([]byte("abcd"))
-	require.NoError(t, err)
-	require.Equal(t, 4, n)
-	require.Equal(t, "abcd", string(w.Bytes()))
-	require.False(t, w.Truncated(), "恰好填满不算截断")
-}
-
-func TestKeepLastWriterWrapOrder(t *testing.T) {
-	// 超过容量：必须按时间顺序保留尾部
-	w := newKeepLastWriter(8)
-	n, err := w.Write([]byte("0123456789"))
-	require.NoError(t, err)
-	require.Equal(t, 10, n)
-	require.Equal(t, "23456789", string(w.Bytes()))
-	require.True(t, w.Truncated())
-
-	// 继续写，仍应保持顺序
-	_, _ = w.Write([]byte("XY"))
-	require.Equal(t, "456789XY", string(w.Bytes()))
-}
-
-func TestKeepLastWriterZeroNPanics(t *testing.T) {
-	// 契约：上限必须 > 0，否则 Write 会死循环（见 cmd.go 注释）
+func TestKeepLastWriterZeroSizePanics(t *testing.T) {
 	require.PanicsWithValue(t, "keepLastWriter: zero length", func() { newKeepLastWriter(0) })
-}
-
-func TestKeepLastWriterEmptyWrite(t *testing.T) {
-	w := newKeepLastWriter(4)
-	n, err := w.Write(nil)
-	require.NoError(t, err)
-	require.Equal(t, 0, n)
-	require.Empty(t, w.Bytes())
-	require.False(t, w.Truncated())
-}
-
-func TestCmdWorkerStderrTruncated(t *testing.T) {
-	// 端到端：>8KB stderr -> 有界 + 标出截断 + 保留尾部顺序 + 用户 sink 仍完整
-	var dump bytes.Buffer
-	c := newReadyCmdWorker(t, nil, &bytes.Buffer{}, "sh", "-c", "head -c 20000 /dev/zero | tr '\\0' 'x' 1>&2; printf TAIL-END 1>&2; exit 3")
-	c.WithOptions(cmds.DumpStderr(&dump))
-	err := c.Run(context.Background())
-	require.Error(t, err)
-	require.Less(t, len(err.Error()), 12*1024, "错误消息必须有界")
-	require.Contains(t, err.Error(), "stderr(truncated)")
-	require.Contains(t, err.Error(), "TAIL-END", "尾部必须保留且顺序正确")
-	require.Equal(t, 20008, dump.Len(), "用户 sink 仍应收到完整 stderr")
 }

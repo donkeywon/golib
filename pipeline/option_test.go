@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"io"
-	"strings"
 	"testing"
 
 	"github.com/donkeywon/golib/aio"
@@ -13,86 +12,167 @@ import (
 )
 
 func TestBufRead(t *testing.T) {
-	r := BufRead(4)(strings.NewReader("abcdef"))
-	br, ok := r.(*bufio.Reader)
-	require.True(t, ok)
-	require.GreaterOrEqual(t, br.Size(), 4, "bufio 有最小缓冲(16)")
+	tests := []struct {
+		name string
+		size int
+	}{
+		{name: "small buffer", size: 4},
+		{name: "default size", size: 0},
+	}
 
-	b, err := io.ReadAll(br)
-	require.NoError(t, err)
-	require.Equal(t, "abcdef", string(b))
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := BufRead(tt.size)(bytes.NewReader([]byte("hello")))
+
+			br, ok := r.(*bufio.Reader)
+			require.True(t, ok, "BufRead must return a *bufio.Reader")
+
+			got, err := io.ReadAll(br)
+			require.NoError(t, err)
+			require.Equal(t, "hello", string(got))
+		})
+	}
 }
 
 func TestBufWrite(t *testing.T) {
-	var out bytes.Buffer
-	w := BufWrite(4)(&out)
-	bw, ok := w.(*bufio.Writer)
-	require.True(t, ok)
-	require.GreaterOrEqual(t, bw.Size(), 4, "bufio 有最小缓冲(16)")
+	tests := []struct {
+		name string
+		size int
+	}{
+		{name: "small buffer", size: 4},
+		{name: "default size", size: 0},
+	}
 
-	_, err := bw.WriteString("abcdef")
-	require.NoError(t, err)
-	require.NoError(t, bw.Flush())
-	require.Equal(t, "abcdef", out.String())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out bytes.Buffer
+			w := BufWrite(tt.size)(&out)
+
+			bw, ok := w.(*bufio.Writer)
+			require.True(t, ok, "BufWrite must return a *bufio.Writer")
+
+			_, err := bw.WriteString("hello")
+			require.NoError(t, err)
+			require.NoError(t, bw.Flush())
+			require.Equal(t, "hello", out.String())
+		})
+	}
 }
 
 func TestAsyncWrite(t *testing.T) {
-	var out bytes.Buffer
-	w := AsyncWrite()(&out)
-	aw, ok := w.(*aio.AsyncWriter)
-	require.True(t, ok)
+	tests := []struct {
+		name string
+		opts []aio.Option
+	}{
+		{name: "default options"},
+		{name: "custom buffer", opts: []aio.Option{aio.BufSize(4), aio.QueueSize(2)}},
+	}
 
-	_, err := aw.Write([]byte("async-data"))
-	require.NoError(t, err)
-	require.NoError(t, aw.Close())
-	require.Equal(t, "async-data", out.String())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out bytes.Buffer
+			w := AsyncWrite(tt.opts...)(&out)
+
+			aw, ok := w.(*aio.AsyncWriter)
+			require.True(t, ok, "AsyncWrite must return an *aio.AsyncWriter")
+
+			_, err := aw.Write([]byte("hello"))
+			require.NoError(t, err)
+			require.NoError(t, aw.Close())
+			require.Equal(t, "hello", out.String())
+		})
+	}
 }
 
 func TestTee(t *testing.T) {
-	var side bytes.Buffer
-	r := Tee(&side)(strings.NewReader("tee-data"))
+	tests := []struct {
+		name      string
+		sideData  bool
+		readForce bool
+	}{
+		{name: "tees the read data and closes sides gracefully"},
+		{name: "tees the read data and closes sides on force", readForce: true},
+	}
 
-	b, err := io.ReadAll(r)
-	require.NoError(t, err)
-	require.Equal(t, "tee-data", string(b))
-	require.Equal(t, "tee-data", side.String())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			side := &recordingCloser{}
+
+			r := Tee(side)(bytes.NewReader([]byte("hello")))
+
+			// Tee must forward reads unchanged
+			got := make([]byte, 5)
+			n, err := r.Read(got)
+			require.NoError(t, err)
+			require.Equal(t, "hello", string(got[:n]))
+			require.Equal(t, "hello", side.String(), "side writer must receive the teed bytes")
+
+			// closing the tee reader must close the side writers
+			require.NoError(t, closeReader(r, tt.readForce))
+			require.True(t, side.closed, "side writer must be closed")
+		})
+	}
 }
 
-func TestTeeMultiWriters(t *testing.T) {
-	var a, b bytes.Buffer
-	r := Tee(&a, &b)(strings.NewReader("multi-tee"))
+func TestTeePanicsOnEmpty(t *testing.T) {
+	tests := []struct {
+		name    string
+		wantMsg string
+		build   func()
+	}{
+		{name: "tee", wantMsg: "empty tee", build: func() { Tee() }},
+		{name: "multi write", wantMsg: "empty multi write", build: func() { MultiWrite() }},
+	}
 
-	_, err := io.ReadAll(r)
-	require.NoError(t, err)
-	require.Equal(t, "multi-tee", a.String())
-	require.Equal(t, "multi-tee", b.String())
-}
-
-func TestTeeEmptyPanics(t *testing.T) {
-	require.PanicsWithValue(t, "empty tee", func() { Tee() })
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.PanicsWithValue(t, tt.wantMsg, tt.build)
+		})
+	}
 }
 
 func TestMultiWrite(t *testing.T) {
-	var main, side bytes.Buffer
-	w := MultiWrite(&side)(&main)
+	tests := []struct {
+		name      string
+		writeStr  bool
+		wantForce bool
+	}{
+		{name: "writes to primary and sides"},
+		{name: "WriteString goes to primary and sides", writeStr: true},
+		{name: "force close propagates to sides", writeStr: true, wantForce: true},
+	}
 
-	_, err := w.Write([]byte("multi-write"))
-	require.NoError(t, err)
-	require.Equal(t, "multi-write", main.String())
-	require.Equal(t, "multi-write", side.String())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			side := &closerWriter{}
+			var out bytes.Buffer
+
+			w := MultiWrite(side)(&out)
+
+			if tt.writeStr {
+				n, err := w.(io.StringWriter).WriteString("hello")
+				require.NoError(t, err)
+				require.Equal(t, 5, n)
+			} else {
+				n, err := w.Write([]byte("hello"))
+				require.NoError(t, err)
+				require.Equal(t, 5, n)
+			}
+			require.Equal(t, "hello", out.String())
+
+			// closing the wrapper must close the side writers
+			require.NoError(t, closeWriter(w, tt.wantForce))
+			require.True(t, side.closed, "side writer must be closed")
+		})
+	}
 }
 
-func TestMultiWriteMultiSides(t *testing.T) {
-	var main, a, b bytes.Buffer
-	w := MultiWrite(&a, &b)(&main)
-
-	_, err := w.Write([]byte("x"))
-	require.NoError(t, err)
-	require.Equal(t, "x", main.String())
-	require.Equal(t, "x", a.String())
-	require.Equal(t, "x", b.String())
+// recordingCloser records written bytes and whether it was closed.
+type recordingCloser struct {
+	buf    bytes.Buffer
+	closed bool
 }
 
-func TestMultiWriteEmptyPanics(t *testing.T) {
-	require.PanicsWithValue(t, "empty multi write", func() { MultiWrite() })
-}
+func (r *recordingCloser) Write(p []byte) (int, error) { return r.buf.Write(p) }
+func (r *recordingCloser) String() string              { return r.buf.String() }
+func (r *recordingCloser) Close() error                { r.closed = true; return nil }

@@ -34,32 +34,29 @@ func (c *cmdWorker) WithOptions(opts ...cmds.Option) {
 func (c *cmdWorker) Run(ctx context.Context) (err error) {
 	l := zerolog.Ctx(ctx).With().Str("cmd", c.name).Logger()
 
-	forceClosed := false
+	ok := false
 	defer func() {
-		if forceClosed {
-			return
-		}
-		closeErr := c.Close(false)
+		closeErr := c.Close(!ok)
 		if closeErr != nil {
 			err = errors.Join(err, errs.Wrap(closeErr, "close failed"))
 		}
 	}()
 
 	cmd := exec.CommandContext(ctx, c.name, c.args...)
+	if c.Reader() != nil {
+		cmd.Stdin = c.Reader()
+	}
+	if c.Writer() != nil {
+		cmd.Stdout = c.Writer()
+	}
 	cmds.WithOptions(cmd, c.opts...)
-	cmds.WithOptions(cmd, func(cmd *exec.Cmd) {
-		if c.Reader() != nil {
-			cmd.Stdin = c.Reader()
-		}
-		if c.Writer() != nil {
-			cmd.Stdout = c.Writer()
-		}
-	})
 	stderrBuf := newKeepLastWriter(8 * 1024)
 	cmds.WithOptions(cmd, cmds.DumpStderr(stderrBuf))
+
 	err = cmd.Run()
 	stderr := stderrBuf.Bytes()
 	if err == nil {
+		ok = true
 		l.Info().Bytes("stderr", stderr).Msg("cmd done")
 		return nil
 	}
@@ -80,11 +77,6 @@ func (c *cmdWorker) Run(ctx context.Context) (err error) {
 		} else {
 			err = errs.Wrapf(err, "stderr: %s", stderr)
 		}
-	}
-	forceClosed = true
-	closeErr := c.Close(true)
-	if closeErr != nil {
-		err = errors.Join(err, errs.Wrap(closeErr, "close failed"))
 	}
 
 	return errs.Wrap(err, "exec cmd failed")

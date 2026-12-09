@@ -65,28 +65,44 @@ type initializer interface {
 }
 
 func (p *Pipeline) Run(ctx context.Context) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	for i, w := range p.ws {
 		if initer, ok := w.(initializer); ok {
-			err := initer.Init(ctx)
+			err := initer.Init(runCtx)
 			if err != nil {
 				return errors.Join(errs.Wrapf(err, "init worker failed: %T(%d)", w, i), errs.Wrap(p.closeOSPipes(), "close os pipes failed"))
 			}
 		}
 	}
 
+	defer p.closeOSPipes()
+
 	allErr := make([]error, len(p.ws))
 
 	wg := &sync.WaitGroup{}
 	for i, w := range p.ws {
 		wg.Go(func() {
+			failed := false
 			defer func() {
-				pnc := recover()
-				if pnc != nil {
+				if pnc := recover(); pnc != nil {
+					failed = true
 					allErr[i] = errs.PanicToErrWithMsg(pnc, "panic on run worker "+strconv.Itoa(i))
 				}
+				if failed {
+					cancel()
+					if c, ok := w.(workerCloser); ok {
+						_ = c.Close(true)
+					} else {
+						_ = closeReader(w.Reader(), true)
+						_ = closeWriter(w.Writer(), true)
+					}
+				}
 			}()
-			err := w.Run(ctx)
+			err := w.Run(runCtx)
 			if err != nil {
+				failed = true
 				allErr[i] = errs.Wrapf(err, "pipeline worker failed: %T(%d)", w, i)
 			}
 		})
@@ -100,12 +116,9 @@ func (p *Pipeline) closeOSPipes() error {
 	if len(p.osPipes) == 0 {
 		return nil
 	}
-	allErr := make([]error, 0, len(p.osPipes))
+	allErr := make([]error, len(p.osPipes))
 	for i := range len(p.osPipes) {
-		err := p.osPipes[i].Close()
-		if err != nil {
-			allErr = append(allErr, err)
-		}
+		allErr[i] = p.osPipes[i].Close()
 	}
 	return errors.Join(allErr...)
 }

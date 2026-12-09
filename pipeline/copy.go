@@ -20,11 +20,6 @@ func NewCopyWorker(bufSize int) Worker {
 	}
 }
 
-type forceCloseResult struct {
-	err    error
-	closed bool
-}
-
 func (c *copyWorker) Run(ctx context.Context) (err error) {
 	if c.bufSize <= 0 {
 		c.bufSize = 32 * 1024
@@ -32,29 +27,24 @@ func (c *copyWorker) Run(ctx context.Context) (err error) {
 	bs := make([]byte, c.bufSize)
 
 	done := make(chan struct{})
-	errCh := make(chan forceCloseResult, 1)
+	abortedCh := make(chan bool, 1)
 	go func() {
-		defer close(errCh)
-
 		select {
 		case <-ctx.Done():
-			errCh <- forceCloseResult{err: c.Close(true), closed: true}
+			c.abort()
+			abortedCh <- true
 		case <-done:
-			errCh <- forceCloseResult{}
+			abortedCh <- false
 		}
 	}()
 
 	defer func() {
 		close(done)
+		aborted := <-abortedCh
 
-		res := <-errCh
-		if !res.closed {
-			closeErr := c.Close(false)
-			if closeErr != nil {
-				err = errors.Join(err, errs.Wrap(closeErr, "close failed"))
-			}
-		} else {
-			err = errors.Join(err, errs.Wrap(res.err, "close failed"))
+		closeErr := c.Close(aborted || err != nil)
+		if closeErr != nil {
+			err = errors.Join(err, errs.Wrap(closeErr, "close failed"))
 		}
 	}()
 
