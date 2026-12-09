@@ -96,6 +96,7 @@ func (p *profd) Init(ctx context.Context) error {
 
 func (p *profd) Run(ctx context.Context) error {
 	<-ctx.Done()
+	agent.Close()
 	return ctx.Err()
 }
 

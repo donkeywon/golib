@@ -2,6 +2,7 @@ package httpu
 
 import (
 	"bufio"
+	"fmt"
 	"net"
 	"net/http"
 )
@@ -25,13 +26,17 @@ func (rp *RecordResponseWriter) WriteHeader(statusCode int) {
 	if rp.Written() {
 		return
 	}
-	if statusCode <= 0 {
-		panic("negative http response status code")
+	if statusCode < 100 || statusCode > 999 {
+		panic(fmt.Sprintf("invalid http response status code: %d", statusCode))
+	}
+
+	rp.ResponseWriter.WriteHeader(statusCode)
+	if statusCode <= 199 && statusCode != http.StatusSwitchingProtocols {
+		return
 	}
 
 	rp.statusCode = statusCode
 	rp.nw = 0
-	rp.ResponseWriter.WriteHeader(statusCode)
 }
 
 func (rp *RecordResponseWriter) Write(data []byte) (int, error) {
@@ -45,23 +50,21 @@ func (rp *RecordResponseWriter) Write(data []byte) (int, error) {
 }
 
 func (rp *RecordResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	h, ok := rp.ResponseWriter.(http.Hijacker)
-	if !ok {
-		return nil, nil, http.ErrNotSupported
+	conn, rw, err := http.NewResponseController(rp.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
 	}
 	if !rp.Written() {
 		rp.nw = 0
 	}
-	return h.Hijack()
+	return conn, rw, nil
 }
 
 func (rp *RecordResponseWriter) Flush() {
 	if !rp.Written() {
 		rp.WriteHeader(http.StatusOK)
 	}
-	if f, ok := rp.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
+	_ = http.NewResponseController(rp.ResponseWriter).Flush()
 }
 
 func (rp *RecordResponseWriter) Written() bool {

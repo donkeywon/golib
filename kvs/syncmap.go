@@ -18,7 +18,7 @@ func (s *SyncMap[K, V]) Load(k K) (V, bool) {
 		var zero V
 		return zero, false
 	}
-	return val.(V), true
+	return cast[V](val), true
 }
 
 func (s *SyncMap[K, V]) LoadOrStore(k K, v V) (V, bool) {
@@ -41,6 +41,14 @@ func (s *SyncMap[K, V]) Delete(k K) {
 
 func (s *SyncMap[K, V]) Range(f func(k K, v V) bool) {
 	s.m.Range(func(k, v any) bool {
-		return f(k.(K), v.(V))
+		return f(cast[K](k), cast[V](v))
 	})
+}
+
+func cast[T any](val any) T {
+	if val == nil {
+		var zero T
+		return zero
+	}
+	return val.(T)
 }

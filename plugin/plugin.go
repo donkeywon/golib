@@ -106,6 +106,9 @@ func Create[P Plugin](typ any) P {
 }
 
 func setCfgReflect(p any, cfg any) {
+	if p == nil || cfg == nil {
+		return
+	}
 	pValue := reflect.ValueOf(p)
 	if pValue.Kind() != reflect.Pointer {
 		panic(fmt.Sprintf("plugin is not CfgSetter[%T] or pointer: %T", cfg, p))
@@ -122,7 +125,7 @@ func setCfgReflect(p any, cfg any) {
 			return
 		}
 	}
-	panic(fmt.Sprintf("plugin has no exported cfg field or SetCfg method: %T has no %T field or SetCfg method", p, cfg))
+	panic(fmt.Sprintf("plugin has no exported cfg field or SetCfg method: %T has no %T field or SetCfg(%T) method", p, cfg, cfg))
 }
 
 func SetCfg[C any](p any, cfg C) {

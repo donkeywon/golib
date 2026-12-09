@@ -13,7 +13,14 @@ func GetFuncName(v any) string {
 	if vv.Kind() != reflect.Func {
 		panic("not func")
 	}
-	return runtime.FuncForPC(vv.Pointer()).Name()
+	if vv.IsNil() {
+		return ""
+	}
+	fn := runtime.FuncForPC(vv.Pointer())
+	if fn == nil {
+		return ""
+	}
+	return fn.Name()
 }
 
 func IsStructPointer(v any) bool {

@@ -2,6 +2,7 @@ package httpu
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json/v2"
 	"encoding/xml"
 	"errors"
@@ -90,11 +91,16 @@ func RespEncoder(w http.ResponseWriter, statusCode int, data any, mime string, e
 		return
 	}
 
+	var buf bytes.Buffer
+	if err := encode(&buf, data); err != nil {
+		panic(errs.Wrap(err, "encode http response data failed"))
+	}
+
 	setHeaders(w, headersKV...)
 	w.WriteHeader(statusCode)
-	err := encode(w, data)
+	_, err := w.Write(buf.Bytes())
 	if err != nil {
-		panic(errs.Wrap(err, "encode http response data failed"))
+		panic(errs.Wrap(err, "write encoded http response data failed"))
 	}
 }
 

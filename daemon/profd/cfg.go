@@ -2,7 +2,7 @@ package profd
 
 const (
 	DefaultEnableGoPs           = false
-	DefaultGoPsAddr             = ":"
+	DefaultGoPsAddr             = ""
 	DefaultEnableWebProf        = false
 	DefaultEnableWebPrettyTrace = false
 	DefaultEnableStatsViz       = false
