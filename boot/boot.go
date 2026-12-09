@@ -30,87 +30,59 @@ import (
 	"golang.org/x/text/language"
 )
 
-type DaemonType string
-
-type Daemon interface {
-	Run(context.Context) error
-}
-
-type initializer interface {
-	Init(context.Context) error
-}
-
-type daemonInfo struct {
-	d      Daemon
-	ctx    context.Context
-	cancel context.CancelCauseFunc
-	done   chan struct{}
-}
-
-type signalError struct {
-	signal os.Signal
-}
-
-type daemonFailedError struct {
-	daemon DaemonType
-}
-
-func (e daemonFailedError) Error() string {
-	return "daemon failed: " + string(e.daemon)
-}
-
-type daemonDoneError struct {
-	daemon DaemonType
-}
-
-func (e daemonDoneError) Error() string {
-	return "daemon done: " + string(e.daemon)
-}
-
-func (s signalError) Error() string {
-	return s.signal.String()
-}
-
 type additionalCfg struct {
 	ptr   any
 	clone func() any
 }
 
-var (
-	_daemonTypes []DaemonType // dependencies in order
-	_daemonsMap  map[DaemonType]*daemonInfo
+var defaultBooter = New()
 
-	_additionalCfgKeys []string
-	_additionalCfgMap  = make(map[string]additionalCfg)
+type Booter struct {
+	pluginRegistry *plugin.Registry
 
-	_stopping atomic.Bool
-)
+	daemonTypes []DaemonType // dependencies in order
+	daemonsMap  map[DaemonType]*daemonInfo
 
-// Reg register a Daemon creator and its config creator.
-func Reg[C any](typ DaemonType, creator plugin.Creator[Daemon], cfgCreator plugin.CfgCreator[C]) {
-	if _, exists := _additionalCfgMap[string(typ)]; exists {
-		panic("daemon name conflict with additional cfg: " + string(typ))
-	}
-	if !slices.Contains(_daemonTypes, typ) {
-		_daemonTypes = append(_daemonTypes, typ)
-	}
-	plugin.Reg(typ, creator, cfgCreator)
+	additionalCfgKeys []string
+	additionalCfgMap  map[string]additionalCfg
+
+	stopping atomic.Bool
 }
 
-// RegCfg register additional config, cfg type must be pointer.
-func RegCfg[C any](name string, cfg *C) {
-	if slices.Contains(_daemonTypes, DaemonType(name)) {
+func Default() *Booter {
+	return defaultBooter
+}
+
+func New() *Booter {
+	return &Booter{
+		pluginRegistry:   plugin.NewRegistry(),
+		additionalCfgMap: make(map[string]additionalCfg),
+	}
+}
+
+func (b *Booter) Reg[C any](typ DaemonType, creator plugin.Creator[Daemon], cfgCreator plugin.CfgCreator[C]) {
+	if _, exists := b.additionalCfgMap[string(typ)]; exists {
+		panic("daemon name conflict with additional cfg: " + string(typ))
+	}
+	if !slices.Contains(b.daemonTypes, typ) {
+		b.daemonTypes = append(b.daemonTypes, typ)
+	}
+	b.pluginRegistry.Reg(typ, creator, cfgCreator)
+}
+
+func (b *Booter) RegCfg[C any](name string, cfg *C) {
+	if slices.Contains(b.daemonTypes, DaemonType(name)) {
 		panic("cfg name conflict with daemon: " + name)
 	}
 	if cfg == nil {
 		panic(fmt.Sprintf("nil cfg: %s/%T", name, cfg))
 	}
 
-	if _, exists := _additionalCfgMap[name]; !exists {
-		_additionalCfgKeys = append(_additionalCfgKeys, name)
+	if _, exists := b.additionalCfgMap[name]; !exists {
+		b.additionalCfgKeys = append(b.additionalCfgKeys, name)
 	}
 
-	_additionalCfgMap[name] = additionalCfg{
+	b.additionalCfgMap[name] = additionalCfg{
 		ptr: cfg,
 		clone: func() any {
 			clone := *cfg
@@ -119,8 +91,8 @@ func RegCfg[C any](name string, cfg *C) {
 	}
 }
 
-func Get[D Daemon](typ DaemonType) D {
-	d, exists := _daemonsMap[typ]
+func (b *Booter) Get[D Daemon](typ DaemonType) D {
+	d, exists := b.daemonsMap[typ]
 	if !exists {
 		panic(fmt.Errorf("daemon %s not exists, register first or get after created", typ))
 	}
@@ -131,39 +103,44 @@ func Get[D Daemon](typ DaemonType) D {
 	return dd
 }
 
-func Boot(opt ...Option) {
-	opts, cfgMap := parseFlagsAndLoadCfg(opt...)
+func (b *Booter) Boot(opt ...Option) error {
+	opts, cfgMap := b.parseFlagsAndLoadCfg(opt...)
 	l := buildLogger(&opts)
 	l.Info().Str("version", buildinfo.Version).Str("build_time", buildinfo.BuildTime).Str("revision", buildinfo.Revision).Time("commit_time", buildinfo.CommitTime).Msg("init")
 
 	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(sigCh)
 	go func() {
-		s := <-sigCh
-		cancel(signalError{s})
+		select {
+		case s := <-sigCh:
+			cancel(signalError{s})
+		case <-ctx.Done():
+		}
 	}()
 
 	var err error
-	err = createDaemons(ctx, cfgMap, &opts, &l)
+	err = b.createDaemons(ctx, cfgMap, &opts, &l)
 	if err != nil {
 		if signaled, signal := isSignaled(ctx); signaled {
 			l.Info().Str("signal", signal.String()).Err(err).Msg("signaled")
-			os.Exit(0)
+			return nil
 		}
 		l.Error().Err(err).Msg("create daemons failed")
-		os.Exit(1)
+		return errs.Wrapf(err, "create daemons failed")
 	}
-	err = initDaemons(ctx, &l)
+	err = b.initDaemons(ctx, &l)
 	if err != nil {
 		if signaled, signal := isSignaled(ctx); signaled {
 			l.Info().Str("signal", signal.String()).Err(err).Msg("signaled")
-			os.Exit(0)
+			return nil
 		}
 		l.Error().Err(err).Msg("init daemons failed")
-		os.Exit(1)
+		return errs.Wrapf(err, "init daemons failed")
 	}
-	runDaemons(ctx, &opts, &l)
+	return b.runDaemons(ctx, &opts, &l)
 }
 
 func isSignaled(ctx context.Context) (bool, os.Signal) {
@@ -173,7 +150,7 @@ func isSignaled(ctx context.Context) (bool, os.Signal) {
 	return false, nil
 }
 
-func parseFlagsAndLoadCfg(opt ...Option) (options, map[string]any) {
+func (b *Booter) parseFlagsAndLoadCfg(opt ...Option) (options, map[string]any) {
 	opts := createOptions(opt...)
 
 	if opts.loggerCfgKey == "" {
@@ -183,8 +160,8 @@ func parseFlagsAndLoadCfg(opt ...Option) (options, map[string]any) {
 		panic("nil logger creator")
 	}
 
-	opts.CfgPath = preParseFlagsAndPrintHelpVersion(opts)
-	cfgMap, cfgKeys := buildCfgMap(&opts, false)
+	opts.CfgPath = b.preParseFlagsAndPrintHelpVersion(opts)
+	cfgMap, cfgKeys := b.buildCfgMap(&opts, false)
 
 	err := loadCfgFromFile(&opts, cfgMap)
 	if err != nil {
@@ -209,9 +186,9 @@ func parseFlagsAndLoadCfg(opt ...Option) (options, map[string]any) {
 	return opts, cfgMap
 }
 
-func preParseFlagsAndPrintHelpVersion(opts options) string {
+func (b *Booter) preParseFlagsAndPrintHelpVersion(opts options) string {
 	dryRunOpts := opts
-	dryRunCfgMap, dryRunCfgKeys := buildCfgMap(&dryRunOpts, true)
+	dryRunCfgMap, dryRunCfgKeys := b.buildCfgMap(&dryRunOpts, true)
 	dryRunParser, err := buildFlagParser(&dryRunOpts, dryRunCfgMap, dryRunCfgKeys)
 	if err != nil {
 		panic(errs.ErrToStackString(errs.Wrap(err, "build flag parser failed")))
@@ -250,9 +227,9 @@ func buildLogger(options *options) zerolog.Logger {
 	return l
 }
 
-func createDaemons(ctx context.Context, cfgMap map[string]any, options *options, l *zerolog.Logger) error {
-	_daemonsMap = make(map[DaemonType]*daemonInfo, len(_daemonTypes))
-	for _, daemonType := range _daemonTypes {
+func (b *Booter) createDaemons(ctx context.Context, cfgMap map[string]any, options *options, l *zerolog.Logger) error {
+	b.daemonsMap = make(map[DaemonType]*daemonInfo, len(b.daemonTypes))
+	for _, daemonType := range b.daemonTypes {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -262,12 +239,12 @@ func createDaemons(ctx context.Context, cfgMap map[string]any, options *options,
 		var d Daemon
 		cfg := cfgMap[string(daemonType)]
 		if reflects.IsNil(cfg) {
-			d = plugin.Create[Daemon](daemonType)
+			d = b.pluginRegistry.Create[Daemon](daemonType)
 		} else {
-			d = plugin.CreateWithCfg[Daemon](daemonType, reflect.ValueOf(cfg).Elem().Interface())
+			d = b.pluginRegistry.CreateWithCfg[Daemon](daemonType, reflect.ValueOf(cfg).Elem().Interface())
 		}
 
-		_daemonsMap[daemonType] = &daemonInfo{
+		b.daemonsMap[daemonType] = &daemonInfo{
 			d:    d,
 			done: make(chan struct{}),
 		}
@@ -281,9 +258,9 @@ func createDaemons(ctx context.Context, cfgMap map[string]any, options *options,
 	return nil
 }
 
-func initDaemons(ctx context.Context, l *zerolog.Logger) error {
+func (b *Booter) initDaemons(ctx context.Context, l *zerolog.Logger) error {
 	var err error
-	for _, daemonType := range _daemonTypes {
+	for _, daemonType := range b.daemonTypes {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -291,7 +268,7 @@ func initDaemons(ctx context.Context, l *zerolog.Logger) error {
 		}
 
 		dctx := l.With().Str("daemon", string(daemonType)).Logger().WithContext(ctx)
-		di := _daemonsMap[daemonType]
+		di := b.daemonsMap[daemonType]
 		if initer, ok := di.d.(initializer); ok {
 			err = initer.Init(dctx)
 			if err != nil {
@@ -302,19 +279,20 @@ func initDaemons(ctx context.Context, l *zerolog.Logger) error {
 	return nil
 }
 
-func runDaemons(ctx context.Context, options *options, l *zerolog.Logger) {
-	var hasErr atomic.Bool
+func (b *Booter) runDaemons(ctx context.Context, options *options, l *zerolog.Logger) error {
 
-	for _, daemonType := range _daemonTypes {
-		di := _daemonsMap[daemonType]
+	for _, daemonType := range b.daemonTypes {
+		di := b.daemonsMap[daemonType]
 		di.ctx, di.cancel = context.WithCancelCause(context.Background()) // no direct with ctx for stop in order
 		di.ctx = l.With().Str("daemon", string(daemonType)).Logger().WithContext(di.ctx)
 	}
 
+	allErr := make([]error, len(b.daemonTypes))
+
 	wg := &sync.WaitGroup{}
-	for _, daemonType := range _daemonTypes {
-		di := _daemonsMap[daemonType]
-		if _stopping.Load() {
+	for i, daemonType := range b.daemonTypes {
+		di := b.daemonsMap[daemonType]
+		if b.stopping.Load() {
 			l.Warn().Str("daemon", string(daemonType)).Msg("shutdown in progress, skip starting daemon")
 			close(di.done)
 			continue
@@ -339,40 +317,39 @@ func runDaemons(ctx context.Context, options *options, l *zerolog.Logger) {
 				return
 			}
 
-			hasErr.Store(true)
 			if e == nil {
 				dl.Error().Msg("daemon done, should not happen")
-				go stopDaemons(daemonDoneError{daemonType}, options.daemonStopTimeout)
+				allErr[i] = errs.Errorf("daemon done, should not happen: %s", daemonType)
+				go b.stopDaemons(daemonDoneError{daemonType}, options.daemonStopTimeout)
 				return
 			}
 			if cause != nil {
+				allErr[i] = errs.Wrapf(cause, "daemon failed: %s", daemonType)
 				dl.Error().Err(cause).Msg("daemon failed")
 			} else {
+				allErr[i] = errs.Wrapf(e, "daemon failed: %s", daemonType)
 				dl.Error().Err(e).Msg("daemon failed")
 			}
-			go stopDaemons(daemonFailedError{daemonType}, options.daemonStopTimeout)
+			go b.stopDaemons(daemonFailedError{daemonType}, options.daemonStopTimeout)
 		})
 	}
 
 	go func() {
 		<-ctx.Done()
-		stopDaemons(context.Cause(ctx), options.daemonStopTimeout)
+		b.stopDaemons(context.Cause(ctx), options.daemonStopTimeout)
 	}()
 
 	wg.Wait()
 
-	if hasErr.Load() {
-		os.Exit(1)
-	}
-	os.Exit(0)
+	return errors.Join(allErr...)
 }
 
-func stopDaemons(cause error, daemonStopTimeout time.Duration) {
-	if !_stopping.CompareAndSwap(false, true) {
+func (b *Booter) stopDaemons(cause error, daemonStopTimeout time.Duration) {
+	if !b.stopping.CompareAndSwap(false, true) {
 		return
 	}
-	for _, daemonType := range slices.Backward(_daemonTypes) {
-		di := _daemonsMap[daemonType]
+	for _, daemonType := range slices.Backward(b.daemonTypes) {
+		di := b.daemonsMap[daemonType]
 		di.cancel(cause)
 		select {
 		case <-di.done:
@@ -445,9 +422,9 @@ func validateCfg(cfgMap map[string]any) error {
 	return nil
 }
 
-func buildCfgMap(options *options, clone bool) (map[string]any, []string) {
-	cfgMap := make(map[string]any, len(_daemonTypes)+len(_additionalCfgKeys)+1)
-	cfgKeys := make([]string, 0, len(_daemonTypes)+len(_additionalCfgKeys)+1)
+func (b *Booter) buildCfgMap(options *options, clone bool) (map[string]any, []string) {
+	cfgMap := make(map[string]any, len(b.daemonTypes)+len(b.additionalCfgKeys)+1)
+	cfgKeys := make([]string, 0, len(b.daemonTypes)+len(b.additionalCfgKeys)+1)
 
 	cfgKeys = append(cfgKeys, options.loggerCfgKey)
 	if clone {
@@ -457,16 +434,16 @@ func buildCfgMap(options *options, clone bool) (map[string]any, []string) {
 		cfgMap[options.loggerCfgKey] = options.loggerCreator
 	}
 
-	for _, daemonType := range _daemonTypes {
-		cfg := plugin.CreateCfg[any](daemonType)
+	for _, daemonType := range b.daemonTypes {
+		cfg := b.pluginRegistry.CreateCfg[any](daemonType)
 		if cfg == nil {
 			continue
 		}
 		cfgMap[string(daemonType)] = reflects.ToPointerIfNot(cfg)
 		cfgKeys = append(cfgKeys, string(daemonType))
 	}
-	for _, key := range _additionalCfgKeys {
-		ac := _additionalCfgMap[key]
+	for _, key := range b.additionalCfgKeys {
+		ac := b.additionalCfgMap[key]
 		if clone {
 			cfgMap[key] = ac.clone()
 		} else {
@@ -479,12 +456,12 @@ func buildCfgMap(options *options, clone bool) (map[string]any, []string) {
 
 func buildFlagParser(options *options, cfgMap map[string]any, cfgKeys []string) (*flags.Parser, error) {
 	var err error
-	parser := flags.NewParser(nil, flags.Default)
-	parser.NamespaceDelimiter = "-"
-	parser.EnvNamespaceDelimiter = "_"
+	flagParser := flags.NewParser(nil, flags.Default)
+	flagParser.NamespaceDelimiter = "-"
+	flagParser.EnvNamespaceDelimiter = "_"
 
 	var g *flags.Group
-	g, err = parser.AddGroup("Application Options", "", options)
+	g, err = flagParser.AddGroup("Application Options", "", options)
 	if err != nil {
 		return nil, errs.Wrapf(err, "add base flags failed")
 	}
@@ -496,17 +473,33 @@ func buildFlagParser(options *options, cfgMap map[string]any, cfgKeys []string) 
 		}
 
 		namespace := strings.ReplaceAll(name, ".", "_")
-		g, err = parser.AddGroup(cases.Title(language.English).String(namespace)+" Options", "", cfgMap[name])
+		g, err = flagParser.AddGroup(cases.Title(language.English).String(namespace)+" Options", "", cfgMap[name])
 		if err != nil {
 			return nil, errs.Wrapf(err, "add flags failed: %s", namespace)
 		}
 		g.Namespace = namespace
 		if options.envPrefix != "" {
-			g.EnvNamespace = strings.ToUpper(options.envPrefix + parser.EnvNamespaceDelimiter + namespace)
+			g.EnvNamespace = strings.ToUpper(options.envPrefix + flagParser.EnvNamespaceDelimiter + namespace)
 		} else {
 			g.EnvNamespace = strings.ToUpper(namespace)
 		}
 	}
 
-	return parser, nil
+	return flagParser, nil
+}
+
+func Reg[C any](typ DaemonType, creator plugin.Creator[Daemon], cfgCreator plugin.CfgCreator[C]) {
+	defaultBooter.Reg(typ, creator, cfgCreator)
+}
+
+func RegCfg[C any](name string, cfg *C) {
+	defaultBooter.RegCfg(name, cfg)
+}
+
+func Get[D Daemon](typ DaemonType) D {
+	return defaultBooter.Get[D](typ)
+}
+
+func Boot(opt ...Option) error {
+	return defaultBooter.Boot(opt...)
 }

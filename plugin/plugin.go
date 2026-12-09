@@ -18,29 +18,39 @@ type CfgSetter[C any] interface {
 
 type Plugin any
 
-var (
-	_pluginCreators    = make(map[any]func() any)
-	_pluginCfgCreators = make(map[any]func() any)
-	_pluginCfgSetters  = make(map[any]func(p any, cfg any))
-)
+var defaultRegistry = NewRegistry()
 
-func Reg[P Plugin, C any](typ any, creator Creator[P], cfgCreator CfgCreator[C]) {
+type Registry struct {
+	pluginCreators    map[any]func() any
+	pluginCfgCreators map[any]func() any
+	pluginCfgSetters  map[any]func(p any, cfg any)
+}
+
+func NewRegistry() *Registry {
+	return &Registry{
+		pluginCreators:    make(map[any]func() any),
+		pluginCfgCreators: make(map[any]func() any),
+		pluginCfgSetters:  make(map[any]func(p any, cfg any)),
+	}
+}
+
+func (r *Registry) Reg[P Plugin, C any](typ any, creator Creator[P], cfgCreator CfgCreator[C]) {
 	validate(typ, creator, cfgCreator)
 
-	_pluginCreators[typ] = func() any { return creator() }
+	r.pluginCreators[typ] = func() any { return creator() }
 	if cfgCreator != nil {
-		_pluginCfgCreators[typ] = func() any { return cfgCreator() }
+		r.pluginCfgCreators[typ] = func() any { return cfgCreator() }
 
-		_pluginCfgSetters[typ] = func(p any, cfgAny any) {
-			if cfgAny == nil {
+		r.pluginCfgSetters[typ] = func(p any, cfgAny any) {
+			if reflects.IsNil(cfgAny) {
 				return
 			}
 
 			SetCfg(p, cfgAny.(C))
 		}
 	} else {
-		delete(_pluginCfgCreators, typ)
-		delete(_pluginCfgSetters, typ)
+		delete(r.pluginCfgCreators, typ)
+		delete(r.pluginCfgSetters, typ)
 	}
 }
 
@@ -50,6 +60,9 @@ func validate[P Plugin, C any](typ any, creator Creator[P], cfgCreator CfgCreato
 	}
 	if typ == nil {
 		panic("nil plugin type")
+	}
+	if !reflect.TypeOf(typ).Comparable() {
+		panic(fmt.Sprintf("non-comparable plugin type: %#v", typ))
 	}
 	if cfgCreator != nil {
 		if reflect.TypeFor[C]().Kind() != reflect.Struct {
@@ -63,10 +76,10 @@ func validate[P Plugin, C any](typ any, creator Creator[P], cfgCreator CfgCreato
 	// }
 }
 
-func CreateWithCfg[P Plugin, C any](typ any, cfg C) P {
-	p := Create[P](typ)
+func (r *Registry) CreateWithCfg[P Plugin, C any](typ any, cfg C) P {
+	p := r.Create[P](typ)
 
-	if cfgSetter, ok := _pluginCfgSetters[typ]; ok {
+	if cfgSetter, ok := r.pluginCfgSetters[typ]; ok {
 		cfgSetter(p, cfg)
 	} else if !reflects.IsNil(cfg) {
 		SetCfg(p, cfg)
@@ -75,9 +88,9 @@ func CreateWithCfg[P Plugin, C any](typ any, cfg C) P {
 	return p
 }
 
-func CreateCfg[C any](typ any) C {
+func (r *Registry) CreateCfg[C any](typ any) C {
 	var zero C
-	f, exists := _pluginCfgCreators[typ]
+	f, exists := r.pluginCfgCreators[typ]
 	if !exists {
 		return zero
 	}
@@ -90,8 +103,8 @@ func CreateCfg[C any](typ any) C {
 	return cc
 }
 
-func Create[P Plugin](typ any) P {
-	f, exists := _pluginCreators[typ]
+func (r *Registry) Create[P Plugin](typ any) P {
+	f, exists := r.pluginCreators[typ]
 	if !exists {
 		panic(fmt.Sprintf("plugin not exists: %+v", typ))
 	}
@@ -113,10 +126,36 @@ func setCfgReflect(p any, cfg any) {
 	if pValue.Kind() != reflect.Pointer {
 		panic(fmt.Sprintf("plugin is not CfgSetter[%T] or pointer: %T", cfg, p))
 	}
+	if pValue.IsNil() {
+		panic(fmt.Sprintf("nil plugin: %#v", p))
+	}
+	if reflects.IsNil(cfg) {
+		return
+	}
 
 	cfgRV := reflect.ValueOf(cfg)
-	if isNil(cfg, cfgRV) {
-		return
+	if m := pValue.MethodByName("SetCfg"); m.IsValid() {
+		mt := m.Type()
+		if mt.NumIn() == 1 && mt.NumOut() == 0 {
+			inType := mt.In(0)
+			switch {
+			case cfgRV.Type().AssignableTo(inType):
+				m.Call([]reflect.Value{cfgRV})
+				return
+			case inType.Kind() == reflect.Pointer && cfgRV.Type().AssignableTo(inType.Elem()):
+				ptr := reflect.New(inType.Elem())
+				ptr.Elem().Set(cfgRV)
+				m.Call([]reflect.Value{ptr})
+				return
+			case cfgRV.Kind() == reflect.Pointer && cfgRV.Elem().Type().AssignableTo(inType):
+				m.Call([]reflect.Value{cfgRV.Elem()})
+				return
+			}
+		}
+	}
+
+	if pValue.Elem().Kind() != reflect.Struct {
+		panic(fmt.Sprintf("non-struct-pointer plugin: %#v", p))
 	}
 
 	for _, field := range pValue.Elem().Fields() {
@@ -158,4 +197,18 @@ func isNil(v any, rv reflect.Value) bool {
 		return rv.IsNil()
 	}
 	return false
+}
+
+func Reg[P Plugin, C any](typ any, creator Creator[P], cfgCreator CfgCreator[C]) {
+	defaultRegistry.Reg(typ, creator, cfgCreator)
+}
+
+func CreateWithCfg[P Plugin, C any](typ any, cfg C) P {
+	return defaultRegistry.CreateWithCfg[P](typ, cfg)
+}
+func CreateCfg[C any](typ any) C {
+	return defaultRegistry.CreateCfg[C](typ)
+}
+func Create[P Plugin](typ any) P {
+	return defaultRegistry.Create[P](typ)
 }
