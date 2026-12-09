@@ -22,7 +22,7 @@
 // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-// Copied from github.com/pkg/errors
+// Copied from github.com/pkg/errors and modified
 
 package errs
 
@@ -35,44 +35,45 @@ import (
 	"strings"
 )
 
+const maxStackDepth = 64
+
 // Frame represents a program counter inside a stack frame.
 // For historical reasons if Frame is interpreted as a uintptr
 // its value represents the program counter + 1.
 type Frame uintptr
 
-// pc returns the program counter for this frame;
-// multiple frames may have the same PC value.
-func (f Frame) pc() uintptr { return uintptr(f) - 1 }
-
-// file returns the full path to the file that contains the
-// function for this Frame's pc.
-func (f Frame) file() string {
-	fn := runtime.FuncForPC(f.pc())
-	if fn == nil {
-		return "unknown"
+func (f Frame) resolve() runtime.Frame {
+	if f == 0 {
+		return runtime.Frame{}
 	}
-	file, _ := fn.FileLine(f.pc())
-	return file
+	var pcs [1]uintptr
+	pcs[0] = uintptr(f)
+	frame, _ := runtime.CallersFrames(pcs[:]).Next()
+	return frame
 }
 
-// line returns the line number of source code of the
-// function for this Frame's pc.
-func (f Frame) line() int {
-	fn := runtime.FuncForPC(f.pc())
-	if fn == nil {
-		return 0
-	}
-	_, line := fn.FileLine(f.pc())
-	return line
-}
-
-// name returns the name of this function, if known.
-func (f Frame) name() string {
-	fn := runtime.FuncForPC(f.pc())
-	if fn == nil {
+func frameName(f runtime.Frame) string {
+	if f.Function == "" {
 		return "unknown"
 	}
-	return fn.Name()
+	return f.Function
+}
+
+func frameFile(f runtime.Frame) string {
+	if f.File == "" {
+		return "unknown"
+	}
+	return f.File
+}
+
+func writeFrameVerbose(w io.Writer, frame runtime.Frame, lineBuf []byte) {
+	_, _ = io.WriteString(w, "\t")
+	_, _ = io.WriteString(w, frameName(frame))
+	_, _ = io.WriteString(w, "(")
+	_, _ = io.WriteString(w, filepath.Base(frameFile(frame)))
+	_, _ = io.WriteString(w, ":")
+	_, _ = w.Write(strconv.AppendInt(lineBuf, int64(frame.Line), 10))
+	_, _ = io.WriteString(w, ")")
 }
 
 // Format formats the frame according to the fmt.Formatter interface.
@@ -84,43 +85,50 @@ func (f Frame) name() string {
 //
 // Format accepts flags that alter the printing of some verbs, as follows:
 //
-//	%+s   function name and path of source file relative to the compile time
-//	      GOPATH separated by \n\t (<funcname>\n\t<path>)
-//	%+v   name(file:line)
+//	%+s   function name and path of source file separated by \n\t (<funcname>\n\t<path>)
+//	%+v   \t<funcname>(<basename>:<line>)
 func (f Frame) Format(s fmt.State, verb rune) {
+	frame := f.resolve()
 	switch verb {
 	case 's':
-		switch {
-		case s.Flag('+'):
-			io.WriteString(s, f.name())
-			io.WriteString(s, "\n\t")
-			io.WriteString(s, f.file())
-		default:
-			io.WriteString(s, filepath.Base(f.file()))
+		if s.Flag('+') {
+			_, _ = io.WriteString(s, frameName(frame))
+			_, _ = io.WriteString(s, "\n\t")
+			_, _ = io.WriteString(s, frameFile(frame))
+		} else {
+			_, _ = io.WriteString(s, filepath.Base(frameFile(frame)))
 		}
 	case 'd':
-		io.WriteString(s, strconv.Itoa(f.line()))
+		var buf [20]byte
+		_, _ = s.Write(strconv.AppendInt(buf[:0], int64(frame.Line), 10))
 	case 'n':
-		io.WriteString(s, funcname(f.name()))
+		_, _ = io.WriteString(s, funcname(frameName(frame)))
 	case 'v':
-		io.WriteString(s, "\t")
-		io.WriteString(s, f.name())
-		io.WriteString(s, "(")
-		io.WriteString(s, filepath.Base(f.file()))
-		io.WriteString(s, ":")
-		io.WriteString(s, strconv.Itoa(f.line()))
-		io.WriteString(s, ")")
+		var buf [20]byte
+		if s.Flag('+') {
+			writeFrameVerbose(s, frame, buf[:0])
+			return
+		}
+		_, _ = io.WriteString(s, filepath.Base(frameFile(frame)))
+		_, _ = io.WriteString(s, ":")
+		_, _ = s.Write(strconv.AppendInt(buf[:0], int64(frame.Line), 10))
 	}
 }
 
-// MarshalText formats a stacktrace Frame as a text string. The output is the
-// same as that of fmt.Sprintf("%+v", f), but without newlines or tabs.
+// MarshalText formats a stacktrace Frame as a text string.
 func (f Frame) MarshalText() ([]byte, error) {
-	name := f.name()
+	frame := f.resolve()
+	name := frameName(frame)
 	if name == "unknown" {
 		return []byte(name), nil
 	}
-	return []byte(fmt.Sprintf("%s %s:%d", name, f.file(), f.line())), nil
+	var buf []byte
+	buf = append(buf, name...)
+	buf = append(buf, ' ')
+	buf = append(buf, frameFile(frame)...)
+	buf = append(buf, ':')
+	buf = strconv.AppendInt(buf, int64(frame.Line), 10)
+	return buf, nil
 }
 
 // StackTrace is stack of Frames from innermost (newest) to outermost (oldest).
@@ -140,11 +148,11 @@ func (st StackTrace) Format(s fmt.State, verb rune) {
 		switch {
 		case s.Flag('+'):
 			for _, f := range st {
-				io.WriteString(s, "\n")
+				_, _ = io.WriteString(s, "\n")
 				f.Format(s, verb)
 			}
 		case s.Flag('#'):
-			fmt.Fprintf(s, "%#v", []Frame(st))
+			_, _ = fmt.Fprintf(s, "%#v", []Frame(st))
 		default:
 			st.formatSlice(s, verb)
 		}
@@ -156,107 +164,157 @@ func (st StackTrace) Format(s fmt.State, verb rune) {
 // formatSlice will format this StackTrace into the given buffer as a slice of
 // Frame, only valid when called with '%s' or '%v'.
 func (st StackTrace) formatSlice(s fmt.State, verb rune) {
-	io.WriteString(s, "[")
+	_, _ = io.WriteString(s, "[")
 	for i, f := range st {
 		if i > 0 {
-			io.WriteString(s, " ")
+			_, _ = io.WriteString(s, " ")
 		}
 		f.Format(s, verb)
 	}
-	io.WriteString(s, "]")
+	_, _ = io.WriteString(s, "]")
 }
 
 // stack represents a stack of program counters.
 type stack []uintptr
 
-func (s *stack) Format(st fmt.State, verb rune) {
-	switch verb {
-	case 'v':
-		switch {
-		case st.Flag('+'):
-			for _, pc := range *s {
-				f := Frame(pc)
-				fmt.Fprintf(st, "\n%+v", f)
-			}
+func (s stack) Format(st fmt.State, verb rune) {
+	if verb == 'v' && st.Flag('+') {
+		s.formatWithIndent(st, "", 0)
+	}
+}
+
+func (s stack) formatWithIndent(w io.Writer, indent string, indentCount int) {
+	if len(s) == 0 {
+		return
+	}
+	var lineBuf [20]byte
+	frames := runtime.CallersFrames(s)
+	for {
+		frame, more := frames.Next()
+		_, _ = io.WriteString(w, "\n")
+		for range indentCount {
+			_, _ = io.WriteString(w, indent)
+		}
+		writeFrameVerbose(w, frame, lineBuf[:0])
+		if !more {
+			break
 		}
 	}
 }
 
-func (s *stack) Stack() []uintptr {
-	return *s
+func (s stack) Stack() []uintptr {
+	return s
 }
 
-func (s *stack) StackTrace() StackTrace {
-	f := make([]Frame, len(*s))
-	for i := 0; i < len(f); i++ {
-		f[i] = Frame((*s)[i])
+func (s stack) StackTrace() StackTrace {
+	f := make([]Frame, len(s))
+	for i, pc := range s {
+		f[i] = Frame(pc)
 	}
 	return f
 }
 
-func callers() *stack {
-	const depth = 32
-	var pcs [depth]uintptr
-	n := runtime.Callers(3, pcs[:])
-	var st stack = pcs[0:n]
-	return &st
+func callers(skip int) stack {
+	var pcs [maxStackDepth]uintptr
+	n := runtime.Callers(skip, pcs[:])
+	st := make(stack, n)
+	copy(st, pcs[:n])
+	return st
 }
 
-// funcname removes the path prefix component of a function's name reported by func.Name().
+// funcname removes the package path prefix from a function name reported by runtime.Frame.Function,
+// handling generic type parameters that may themselves contain slashes and dots.
 func funcname(name string) string {
-	i := strings.LastIndex(name, "/")
-	name = name[i+1:]
-	i = strings.Index(name, ".")
-	return name[i+1:]
+	prefix := name
+	if i := strings.IndexByte(prefix, '['); i >= 0 {
+		prefix = prefix[:i]
+	}
+	if i := strings.LastIndexByte(prefix, '/'); i >= 0 {
+		name = name[i+1:]
+		prefix = prefix[i+1:]
+	}
+	if i := strings.IndexByte(prefix, '.'); i >= 0 {
+		name = name[i+1:]
+	}
+	return name
 }
 
-func deduplicateWithStackErr(err error, s *stack) int {
+func deduplicateWithStackErr(err error, s stack) int {
+	return deduplicateWithStackErrDepth(err, s, 0)
+}
+
+func deduplicateWithStackErrDepth(err error, s stack, depth int) int {
+	if err == nil || len(s) == 0 || depth >= maxErrDepth {
+		return len(s)
+	}
 	switch terr := err.(type) {
 	case wrappedErrs, anotherWrappedErrs:
+		minIdx := len(s)
+		if st, ok := terr.(stackTracer); ok {
+			minIdx = min(minIdx, deduplicateWithStackTracer(st, s))
+			if minIdx == 0 {
+				return 0
+			}
+		}
 		var errs []error
 		if tterr, ok := terr.(wrappedErrs); ok {
 			errs = tterr.Unwrap()
 		} else {
 			errs = terr.(anotherWrappedErrs).WrappedErrors()
 		}
-		if len(errs) == 0 {
-			return len(*s)
-		}
-		minIdx := deduplicateWithStackErr(errs[0], s)
-		for i := 1; i < len(errs); i++ {
-			minIdx = minInt(minIdx, deduplicateWithStackErr(errs[i], s))
+		for _, e := range errs {
+			if e == nil {
+				continue
+			}
+			minIdx = min(minIdx, deduplicateWithStackErrDepth(e, s, depth+1))
+			if minIdx == 0 {
+				return 0
+			}
 		}
 		return minIdx
 	case wrappedErr:
-		switch wterr := terr.(type) {
-		case stackTracer:
-			return minInt(deduplicateWithStackTracer(wterr, s), deduplicateWithStackErr(terr.Unwrap(), s))
-		default:
-			return deduplicateWithStackErr(wterr.Unwrap(), s)
+		minIdx := len(s)
+		if st, ok := terr.(stackTracer); ok {
+			minIdx = min(minIdx, deduplicateWithStackTracer(st, s))
+			if minIdx == 0 {
+				return 0
+			}
 		}
+		return min(minIdx, deduplicateWithStackErrDepth(terr.Unwrap(), s, depth+1))
 	case stackTracer:
 		return deduplicateWithStackTracer(terr, s)
 	}
-	return len(*s)
+	return len(s)
 }
 
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func deduplicateWithStackTracer(err stackTracer, s *stack) int {
-	st := s.Stack()
+func deduplicateWithStackTracer(err stackTracer, s stack) int {
 	errSt := err.Stack()
+	if len(errSt) == 0 || len(s) == 0 {
+		return len(s)
+	}
 
-	for i := 0; i < len(errSt); i++ {
-		for j := 0; j < len(st); j++ {
-			if st[j] == errSt[i] {
-				return j
+	i, j := len(errSt)-1, len(s)-1
+	if errSt[i] != s[j] {
+		// Only scan upward when errSt was truncated at maxStackDepth.
+		if len(errSt) < maxStackDepth {
+			return len(s)
+		}
+		found := false
+		for k := j - 1; k >= 0; k-- {
+			if s[k] == errSt[i] {
+				j = k
+				found = true
+				break
 			}
 		}
+		if !found {
+			return len(s)
+		}
 	}
-	return len(*s)
+
+	for i >= 0 && j >= 0 && errSt[i] == s[j] {
+		i--
+		j--
+	}
+	return j + 1
 }

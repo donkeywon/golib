@@ -29,7 +29,7 @@ package errs
 import (
 	"fmt"
 	"io"
-	"log/slog"
+	"strings"
 )
 
 // New returns an error with the supplied message.
@@ -37,23 +37,35 @@ import (
 func New(message string) error {
 	return &fundamental{
 		msg:   message,
-		stack: callers(),
+		stack: callers(3),
 	}
 }
 
 // Errorf formats according to a format specifier and returns the string
-// as a value that satisfies error.
+// as a value that satisfies error. If the format specifier includes a %w verb,
+// the returned error wraps the operand(s) and preserves Unwrap semantics.
 // Errorf also records the stack trace at the point it was called.
 func Errorf(format string, args ...any) error {
-	return &fundamental{
-		msg:   fmt.Sprintf(format, args...),
-		stack: callers(),
+	if !strings.ContainsRune(format, 'w') {
+		return &fundamental{
+			msg:   fmt.Sprintf(format, args...),
+			stack: callers(3),
+		}
+	}
+
+	err := fmt.Errorf(format, args...)
+	switch err.(type) {
+	case wrappedErr, wrappedErrs:
+		s := callers(3)
+		return &withStack{error: err, stack: s, foldAt: deduplicateWithStackErr(err, s)}
+	default:
+		return &fundamental{msg: err.Error(), stack: callers(3)}
 	}
 }
 
-// fundamental is an error that has a message and a stack, but no caller.
+// fundamental is an error that has a message and a stack, but no cause.
 type fundamental struct {
-	*stack
+	stack
 	msg string
 }
 
@@ -63,40 +75,41 @@ func (f *fundamental) Format(s fmt.State, verb rune) {
 	switch verb {
 	case 'v':
 		if s.Flag('+') {
-			io.WriteString(s, f.msg)
+			_, _ = io.WriteString(s, f.msg)
 			f.stack.Format(s, verb)
 			return
 		}
 		fallthrough
 	case 's':
-		io.WriteString(s, f.msg)
+		_, _ = io.WriteString(s, f.msg)
 	case 'q':
-		fmt.Fprintf(s, "%q", f.msg)
+		_, _ = fmt.Fprintf(s, "%q", f.msg)
 	}
-}
-
-func (f *fundamental) LogValue() slog.Value {
-	return slog.StringValue(ErrToStackString(f))
 }
 
 // WithStack annotates err with a stack trace at the point WithStack was called.
 // If err is nil, WithStack returns nil.
 func WithStack(err error) error {
+	return WithStackSkip(err, 1)
+}
+
+// WithStackSkip annotates err with a stack trace skipping extra caller frames.
+// If err is nil, WithStackSkip returns nil.
+func WithStackSkip(err error, skip int) error {
 	if err == nil {
 		return nil
 	}
-	s := callers()
-	folded := deduplicateWithStackErr(err, s)
+	s := callers(3 + max(skip, 0))
 	return &withStack{
-		err,
-		s,
-		folded,
+		error:  err,
+		stack:  s,
+		foldAt: deduplicateWithStackErr(err, s),
 	}
 }
 
 type withStack struct {
 	error
-	*stack
+	stack
 	foldAt int
 }
 
@@ -112,33 +125,35 @@ func (w *withStack) Format(s fmt.State, verb rune) {
 		}
 		fallthrough
 	case 's':
-		io.WriteString(s, w.Error())
+		_, _ = io.WriteString(s, w.Error())
 	case 'q':
-		fmt.Fprintf(s, "%q", w.Error())
+		_, _ = fmt.Fprintf(s, "%q", w.Error())
 	}
-}
-
-func (w *withStack) LogValue() slog.Value {
-	return slog.StringValue(ErrToStackString(w))
 }
 
 // Wrap returns an error annotating err with a stack trace
 // at the point Wrap is called, and the supplied message.
 // If err is nil, Wrap returns nil.
 func Wrap(err error, message string) error {
+	return WrapSkip(err, 1, message)
+}
+
+// WrapSkip is like Wrap but skips extra caller frames.
+func WrapSkip(err error, skip int, message string) error {
 	if err == nil {
 		return nil
 	}
-	err = &withMessage{
-		cause: err,
-		msg:   message,
+	if message != "" {
+		err = &withMessage{
+			cause: err,
+			msg:   message,
+		}
 	}
-	s := callers()
-	folded := deduplicateWithStackErr(err, s)
+	s := callers(3 + max(skip, 0))
 	return &withStack{
-		err,
-		s,
-		folded,
+		error:  err,
+		stack:  s,
+		foldAt: deduplicateWithStackErr(err, s),
 	}
 }
 
@@ -146,27 +161,33 @@ func Wrap(err error, message string) error {
 // at the point Wrapf is called, and the format specifier.
 // If err is nil, Wrapf returns nil.
 func Wrapf(err error, format string, args ...any) error {
+	return WrapfSkip(err, 1, format, args...)
+}
+
+// WrapfSkip is like Wrapf but skips extra caller frames.
+func WrapfSkip(err error, skip int, format string, args ...any) error {
 	if err == nil {
 		return nil
 	}
-	err = &withMessage{
-		cause: err,
-		msg:   fmt.Sprintf(format, args...),
+	if msg := fmt.Sprintf(format, args...); msg != "" {
+		err = &withMessage{
+			cause: err,
+			msg:   msg,
+		}
 	}
-	s := callers()
-	folded := deduplicateWithStackErr(err, s)
+	s := callers(3 + max(skip, 0))
 	return &withStack{
-		err,
-		s,
-		folded,
+		error:  err,
+		stack:  s,
+		foldAt: deduplicateWithStackErr(err, s),
 	}
 }
 
 // WithMessage annotates err with a new message.
 // If err is nil, WithMessage returns nil.
 func WithMessage(err error, message string) error {
-	if err == nil {
-		return nil
+	if err == nil || message == "" {
+		return err
 	}
 	return &withMessage{
 		cause: err,
@@ -180,9 +201,13 @@ func WithMessagef(err error, format string, args ...any) error {
 	if err == nil {
 		return nil
 	}
+	msg := fmt.Sprintf(format, args...)
+	if msg == "" {
+		return err
+	}
 	return &withMessage{
 		cause: err,
-		msg:   fmt.Sprintf(format, args...),
+		msg:   msg,
 	}
 }
 
@@ -191,7 +216,12 @@ type withMessage struct {
 	msg   string
 }
 
-func (w *withMessage) Error() string { return w.msg + ": " + w.cause.Error() }
+func (w *withMessage) Error() string {
+	if w.msg == "" {
+		return w.cause.Error()
+	}
+	return w.msg + ": " + w.cause.Error()
+}
 
 // Unwrap provides compatibility for Go 1.13 error chains.
 func (w *withMessage) Unwrap() error { return w.cause }
@@ -204,11 +234,9 @@ func (w *withMessage) Format(s fmt.State, verb rune) {
 			return
 		}
 		fallthrough
-	case 's', 'q':
-		io.WriteString(s, w.Error())
+	case 's':
+		_, _ = io.WriteString(s, w.Error())
+	case 'q':
+		_, _ = fmt.Fprintf(s, "%q", w.Error())
 	}
-}
-
-func (w *withMessage) LogValue() slog.Value {
-	return slog.StringValue(ErrToStackString(w))
 }

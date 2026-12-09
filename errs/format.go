@@ -3,14 +3,16 @@ package errs
 import (
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"unsafe"
 )
 
-var (
+const (
 	_errsPrefix    = "multi error occurred:"
 	_errsSeparator = "- "
-	_errsIndent    = []byte("  ")
+	_errsIndent    = "  "
+	maxErrDepth    = 64
 )
 
 type wrappedErr interface {
@@ -33,38 +35,22 @@ type errFmtState struct{ *buffer }
 
 var _ fmt.State = errFmtState{}
 
-func (errFmtState) Flag(c int) bool {
-	switch c {
-	case '+':
-		return true
-	default:
-		return false
+func (errFmtState) Flag(c int) bool                { return c == '+' }
+func (errFmtState) Width() (wid int, ok bool)      { return 0, false }
+func (errFmtState) Precision() (prec int, ok bool) { return 0, false }
+
+func writeIndent(w io.Writer, indent string, indentCount int, s string) {
+	if indentCount <= 0 {
+		_, _ = io.WriteString(w, s)
+		return
 	}
-}
-
-func (errFmtState) Width() (wid int, ok bool)      { panic("should not be called") }
-func (errFmtState) Precision() (prec int, ok bool) { panic("should not be called") }
-
-var newLineBytes = []byte{'\n'}
-
-func writeIndent(w io.Writer, indent []byte, indentCount int, skipFirst bool, s string) {
-	first := true
-	for len(s) > 0 {
-		if first && skipFirst {
-			first = false
-		} else {
+	for line := range strings.Lines(s) {
+		if line != "\n" {
 			for range indentCount {
-				w.Write(indent)
+				_, _ = io.WriteString(w, indent)
 			}
 		}
-
-		idx := strings.IndexByte(s, '\n')
-		if idx < 0 {
-			idx = len(s) - 1
-		}
-
-		io.WriteString(w, s[:idx+1])
-		s = s[idx+1:]
+		_, _ = io.WriteString(w, line)
 	}
 }
 
@@ -79,95 +65,189 @@ func ErrToStackString(err error) string {
 }
 
 func ErrToStack(err error, w io.Writer, errsDepth int) {
+	errToStack(err, w, errsDepth, 0)
+}
+
+func errToStack(err error, w io.Writer, errsDepth, depth int) {
 	if err == nil {
 		return
 	}
-	switch terr := err.(type) {
-	case wrappedErrs, anotherWrappedErrs:
-		var errs []error
-		if tterr, ok := terr.(wrappedErrs); ok {
-			errs = tterr.Unwrap()
-		} else {
-			errs = terr.(anotherWrappedErrs).WrappedErrors()
-		}
-		if len(errs) == 0 {
-			return
-		} else if len(errs) == 1 {
-			ErrToStack(errs[0], w, errsDepth)
-		} else {
-			writeIndent(w, _errsIndent, errsDepth, false, _errsPrefix)
-			for _, e := range errs {
-				w.Write(newLineBytes)
-				writeIndent(w, _errsIndent, errsDepth+1, false, _errsSeparator)
+	if depth >= maxErrDepth {
+		writeIndent(w, _errsIndent, errsDepth, err.Error())
+		return
+	}
 
-				_buf := getBuffer()
-				ErrToStack(e, _buf, errsDepth+2)
-				writeIndent(w, _errsIndent, 0, true, strings.TrimLeft(_buf.String(), " \n"))
-				_buf.free()
-			}
+	switch terr := err.(type) {
+	case *fundamental:
+		writeIndent(w, _errsIndent, errsDepth, terr.msg)
+		terr.stack.formatWithIndent(w, _errsIndent, errsDepth)
+
+	case *withMessage:
+		if terr.cause != nil {
+			errToStack(terr.cause, w, errsDepth, depth+1)
 		}
+		if terr.msg != "" {
+			if terr.cause != nil {
+				_, _ = io.WriteString(w, "\n")
+			}
+			writeIndent(w, _errsIndent, errsDepth, "cause: "+terr.msg)
+		}
+
+	case *withStack:
+		if terr.error != nil {
+			errToStack(terr.error, w, errsDepth, depth+1)
+		}
+		foldAt := min(max(terr.foldAt, 0), len(terr.stack))
+		if foldAt == 0 && len(terr.stack) > 0 {
+			foldAt = 1
+		}
+		terr.stack[:foldAt].formatWithIndent(w, _errsIndent, errsDepth)
+		if rem := len(terr.stack) - foldAt; rem > 0 {
+			_, _ = io.WriteString(w, "\n")
+			writeIndent(w, _errsIndent, errsDepth, "\t... "+strconv.Itoa(rem)+" more")
+		}
+
+	case wrappedErrs, anotherWrappedErrs:
+		var rawErrs []error
+		isAnother := false
+		if tterr, ok := terr.(wrappedErrs); ok {
+			rawErrs = tterr.Unwrap()
+		} else {
+			rawErrs = terr.(anotherWrappedErrs).WrappedErrors()
+			isAnother = true
+		}
+
+		nonNil := filterNonNil(rawErrs)
+		if len(nonNil) == 0 {
+			if msg := terr.Error(); msg != "" {
+				writeIndent(w, _errsIndent, errsDepth, msg)
+			}
+			return
+		}
+		if len(nonNil) == 1 {
+			errToStack(nonNil[0], w, errsDepth, depth+1)
+			return
+		}
+
+		header := _errsPrefix
+		if !isAnother && !isPlainJoinErr(terr, nonNil) {
+			header = terr.Error()
+		}
+		writeIndent(w, _errsIndent, errsDepth, header)
+		for _, e := range nonNil {
+			_, _ = io.WriteString(w, "\n")
+			writeIndent(w, _errsIndent, errsDepth+1, _errsSeparator)
+
+			buf := getBuffer()
+			errToStack(e, buf, errsDepth+2, depth+1)
+			_, _ = io.WriteString(w, strings.TrimLeft(bytes2String(buf.Bytes()), " \n"))
+			buf.free()
+		}
+
+	case fmt.Formatter:
+		buf := getBuffer()
+		terr.Format(errFmtState{buf}, 'v')
+		writeIndent(w, _errsIndent, errsDepth, strings.TrimLeft(bytes2String(buf.Bytes()), " \n"))
+		buf.free()
+
 	case wrappedErr:
 		werr := terr.Unwrap()
-		if werr != nil {
-			ErrToStack(werr, w, errsDepth)
+		if werr == nil {
+			writeIndent(w, _errsIndent, errsDepth, err.Error())
+			return
 		}
-
-		if emsg, ok := err.(*withMessage); ok {
-			w.Write(newLineBytes)
-			writeIndent(w, _errsIndent, errsDepth, false, "cause: ")
-			w.Write(string2Bytes(emsg.msg))
-		} else if estack, ok := err.(*withStack); ok {
-			sf := (*estack.stack)[:estack.foldAt]
-			stackLen := len(*estack.stack)
-
-			_buf := getBuffer()
-			(&sf).Format(errFmtState{_buf}, 'v')
-			writeIndent(w, _errsIndent, errsDepth, false, _buf.String())
-			_buf.free()
-
-			if estack.foldAt < stackLen {
-				w.Write(newLineBytes)
-				writeIndent(w, _errsIndent, errsDepth, false, fmt.Sprintf("\t... %d more", stackLen-estack.foldAt))
+		errToStack(werr, w, errsDepth, depth+1)
+		msg := err.Error()
+		if innerMsg := werr.Error(); innerMsg != "" {
+			if msg == innerMsg {
+				return
 			}
-		} else {
-			w.Write(newLineBytes)
-			writeIndent(w, _errsIndent, errsDepth, false, "cause: ")
-			w.Write(string2Bytes(err.Error()))
+			prefix, ok := strings.CutSuffix(msg, ": "+innerMsg)
+			if ok && prefix != "" {
+				msg = prefix
+			}
 		}
-	case fmt.Formatter:
-		_buf := getBuffer()
-		terr.Format(errFmtState{_buf}, 'v')
-		writeIndent(w, _errsIndent, errsDepth, false, strings.TrimLeft(bytes2String(_buf.Bytes()), " \n"))
-		_buf.free()
+		if msg != "" {
+			_, _ = io.WriteString(w, "\n")
+			writeIndent(w, _errsIndent, errsDepth, "cause: "+msg)
+		}
+
 	default:
-		w.Write(string2Bytes(terr.Error()))
+		writeIndent(w, _errsIndent, errsDepth, terr.Error())
 	}
+}
+
+func filterNonNil(errs []error) []error {
+	hasNil := false
+	for _, e := range errs {
+		if e == nil {
+			hasNil = true
+			break
+		}
+	}
+	if !hasNil {
+		return errs
+	}
+	out := make([]error, 0, len(errs))
+	for _, e := range errs {
+		if e != nil {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func isPlainJoinErr(err error, children []error) bool {
+	msg := err.Error()
+	for i, child := range children {
+		if i > 0 {
+			if len(msg) == 0 || msg[0] != '\n' {
+				return false
+			}
+			msg = msg[1:]
+		}
+		cmsg := child.Error()
+		if !strings.HasPrefix(msg, cmsg) {
+			return false
+		}
+		msg = msg[len(cmsg):]
+	}
+	return len(msg) == 0
 }
 
 func PanicToErr(p any) error {
-	return PanicToErrWithMsg(p, "panic")
+	return panicToErr(p, "panic", 1)
 }
 
 func PanicToErrWithMsg(p any, msg string) error {
-	var err error
+	return panicToErr(p, msg, 1)
+}
+
+func panicToErr(p any, msg string, extraSkip int) error {
+	if p == nil {
+		return nil
+	}
 	switch pt := p.(type) {
 	case error:
-		err = Wrap(pt, msg)
-	default:
 		if msg == "" {
-			err = Errorf("%+v", p)
+			return WithStackSkip(pt, extraSkip+1)
+		}
+		return WrapSkip(pt, extraSkip+1, msg)
+	default:
+		var text string
+		if msg == "" {
+			text = fmt.Sprintf("%+v", p)
 		} else {
-			err = Errorf("%s: %+v", msg, p)
+			text = fmt.Sprintf("%s: %+v", msg, p)
+		}
+		return &fundamental{
+			msg:   text,
+			stack: callers(3 + extraSkip),
 		}
 	}
-	return err
 }
 
 // for zero dep.
 func bytes2String(bs []byte) string {
 	return unsafe.String(unsafe.SliceData(bs), len(bs))
-}
-
-func string2Bytes(s string) []byte {
-	return unsafe.Slice(unsafe.StringData(s), len(s))
 }

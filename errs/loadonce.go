@@ -24,7 +24,7 @@ func (e *LoadOnceError) LoadOnce() error {
 		return nil
 	}
 	e.loaded = true
-	return errors.Join(e.errs...)
+	return joinErrors(e.errs)
 }
 
 func (e *LoadOnceError) Load() error {
@@ -34,11 +34,25 @@ func (e *LoadOnceError) Load() error {
 		return nil
 	}
 	e.loaded = true
-	return errors.Join(e.errs...)
+	return joinErrors(e.errs)
 }
 
 func (e *LoadOnceError) Add(err error) {
+	if err == nil {
+		return
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.errs = append(e.errs, err)
+}
+
+func joinErrors(errs []error) error {
+	switch len(errs) {
+	case 0:
+		return nil
+	case 1:
+		return errs[0]
+	default:
+		return errors.Join(errs...)
+	}
 }
