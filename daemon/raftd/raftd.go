@@ -42,6 +42,8 @@ type Raftd struct {
 	onNodeRemoved      []func(context.Context, string, string)
 	onNodeAdded        []func(context.Context, string, string)
 
+	closers []io.Closer
+
 	fsm raft.FSM
 }
 
@@ -86,7 +88,7 @@ func (r *Raftd) Init(ctx context.Context) error {
 		}
 	}
 
-	r.r, err = newRaft(&r.cfg, r.fsm, r.buildLogger())
+	r.r, r.closers, err = newRaft(&r.cfg, r.fsm, r.buildLogger())
 	if err != nil {
 		return errs.Wrap(err, "failed to init raft node")
 	}
@@ -145,6 +147,18 @@ func (r *Raftd) Run(ctx context.Context) error {
 	go r.observe(ctx)
 
 	<-ctx.Done()
+
+	r.r.DeregisterObserver(r.ob)
+	allErr := []error{ctx.Err()}
+	if err := r.r.Shutdown().Error(); err != nil {
+		allErr = append(allErr, errs.Wrap(err, "shutdown raft failed"))
+	}
+	for _, c := range r.closers {
+		if err := c.Close(); err != nil {
+			allErr = append(allErr, err)
+		}
+	}
+
 	return ctx.Err()
 }
 
@@ -251,12 +265,9 @@ func (r *Raftd) DelNode(node Node, timeout time.Duration) error {
 	if err != nil {
 		return errs.Wrap(err, "invalid node")
 	}
-	_, nodeIDs, nodeAddrs, err := r.Nodes()
+	err = r.checkNodeExists(node)
 	if err != nil {
-		return errs.Wrap(err, "get nodes failed")
-	}
-	if !slices.Contains(nodeIDs, node.ID) || !slices.Contains(nodeAddrs, node.Addr()) {
-		return ErrNodeNotExists
+		return err
 	}
 
 	f := r.r.RemoveServer(raft.ServerID(node.ID), 0, timeout)
@@ -267,17 +278,31 @@ func (r *Raftd) DelNode(node Node, timeout time.Duration) error {
 	return nil
 }
 
+func (r *Raftd) checkNodeExists(node Node) error {
+	nodes, _, _, err := r.Nodes()
+	if err != nil {
+		return errs.Wrap(err, "get nodes failed")
+	}
+
+	for _, n := range nodes {
+		if n.ID == raft.ServerID(node.ID) {
+			if n.Address == raft.ServerAddress(node.Addr()) {
+				return nil
+			}
+			return errs.Errorf("not expected node addr, request: %s, actual: %s", node.Addr(), n.Address)
+		}
+	}
+	return ErrNodeNotExists
+}
+
 func (r *Raftd) TransferLeadershipTo(node Node) error {
 	err := v.Struct(&node)
 	if err != nil {
 		return errs.Wrap(err, "invalid node")
 	}
-	_, nodeIDs, nodeAddrs, err := r.Nodes()
+	err = r.checkNodeExists(node)
 	if err != nil {
-		return errs.Wrap(err, "get nodes failed")
-	}
-	if !slices.Contains(nodeIDs, node.ID) || !slices.Contains(nodeAddrs, node.Addr()) {
-		return ErrNodeNotExists
+		return err
 	}
 
 	f := r.r.LeadershipTransferToServer(raft.ServerID(node.ID), raft.ServerAddress(node.Addr()))
@@ -441,7 +466,7 @@ func (r *Raftd) observe(ctx context.Context) {
 	}
 }
 
-func newRaft(cfg *Cfg, fsm raft.FSM, logger io.Writer) (r *raft.Raft, err error) {
+func newRaft(cfg *Cfg, fsm raft.FSM, logger io.Writer) (r *raft.Raft, closers []io.Closer, err error) {
 	rcfg := raft.DefaultConfig()
 	rcfg.LocalID = raft.ServerID(cfg.NodeID)
 	rcfg.HeartbeatTimeout = cfg.HeartbeatTimeout
@@ -456,27 +481,18 @@ func newRaft(cfg *Cfg, fsm raft.FSM, logger io.Writer) (r *raft.Raft, err error)
 	rcfg.LogLevel = cfg.LogLevel
 
 	var (
-		ls     raft.LogStore
-		stable raft.StableStore
-		ss     raft.SnapshotStore
-		ts     raft.Transport
+		ls     *raftboltdb.BoltStore
+		stable *raftboltdb.BoltStore
+		ss     *raft.FileSnapshotStore
+		ts     *raft.NetworkTransport
 	)
 	defer func() {
 		if err == nil || r != nil {
 			return
 		}
-		if c, ok := ts.(io.Closer); ok {
-			_ = c.Close()
-		}
-		if c, ok := ls.(io.Closer); ok {
-			_ = c.Close()
-		}
-		if c, ok := stable.(io.Closer); ok {
-			_ = c.Close()
-		}
-		if c, ok := ss.(io.Closer); ok {
-			_ = c.Close()
-		}
+		ts.Close()
+		ls.Close()
+		stable.Close()
 	}()
 
 	resolvedAdvertiseAddr, err := net.ResolveTCPAddr("tcp", cfg.AdvertiseAddr)
@@ -496,12 +512,14 @@ func newRaft(cfg *Cfg, fsm raft.FSM, logger io.Writer) (r *raft.Raft, err error)
 		err = errs.Wrap(err, "failed to create raft boltdb log store")
 		return
 	}
+	closers = append(closers, ls)
 
 	stable, err = raftboltdb.NewBoltStore(filepath.Join(cfg.DataDir, "stable.db"))
 	if err != nil {
 		err = errs.Wrap(err, "failed to create raft boltdb stable store")
 		return
 	}
+	closers = append(closers, stable)
 
 	ss, err = raft.NewFileSnapshotStore(filepath.Join(cfg.DataDir, "snapshot"), cfg.SnapshotRetainCount, logger)
 	if err != nil {
