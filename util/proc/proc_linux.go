@@ -97,6 +97,9 @@ func FindAllChildrenPid(ctx context.Context, pid int) ([]int, error) {
 
 			children2, err := FindAllChildrenPid(ctx, cpid)
 			if err != nil {
+				if isLinuxProcNotExists(err) {
+					continue
+				}
 				return nil, err
 			}
 			if len(children2) == 0 {
@@ -107,4 +110,8 @@ func FindAllChildrenPid(ctx context.Context, pid int) ([]int, error) {
 	}
 
 	return children, nil
+}
+
+func isLinuxProcNotExists(err error) bool {
+	return isProcNotExist(err) || errors.Is(err, syscall.ESRCH)
 }

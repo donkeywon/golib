@@ -7,6 +7,8 @@ import (
 	"errors"
 	"syscall"
 	"time"
+
+	"github.com/donkeywon/golib/errs"
 )
 
 func Kill(pid int, sig syscall.Signal) error {
@@ -48,7 +50,7 @@ func MustKill(ctx context.Context, pid int, interval time.Duration, count int, s
 }
 
 func MustKillGroup(ctx context.Context, pgid int, interval time.Duration, count int, sig ...syscall.Signal) error {
-	exists, err := Exists(pgid)
+	exists, err := groupExists(pgid)
 	if err != nil {
 		return err
 	}
@@ -65,14 +67,28 @@ func MustKillGroup(ctx context.Context, pgid int, interval time.Duration, count 
 			return err
 		}
 
-		err = WaitProcExit(ctx, pgid, interval, count)
-		if err == nil {
-			return nil
-		}
+		err = WaitGroupExit(ctx, pgid, interval, count)
 		if !errors.Is(err, ErrProcessNotExit) {
 			return err
 		}
 	}
-
 	return ErrProcessNotExit
+}
+
+func groupExists(pgid int) (bool, error) {
+	if pgid <= 1 {
+		return false, errs.Wrapf(syscall.EINVAL, "invalid pgid: %d", pgid)
+	}
+
+	err := syscall.Kill(-pgid, 0)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, syscall.ESRCH):
+		return false, nil
+	case errors.Is(err, syscall.EPERM):
+		return true, nil
+	default:
+		return false, err
+	}
 }

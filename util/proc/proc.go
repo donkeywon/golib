@@ -10,6 +10,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/donkeywon/golib/errs"
 	"github.com/shirou/gopsutil/v4/process"
 	"golang.org/x/sync/errgroup"
 )
@@ -19,35 +20,47 @@ var (
 	ErrProcessNotExit = errors.New("process not exit")
 )
 
+func isProcNotExist(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, process.ErrorProcessNotRunning)
+}
+
 func Exists(pid int) (bool, error) {
 	return process.PidExists(int32(pid))
 }
 
 func WaitProcExit(ctx context.Context, pid int, interval time.Duration, count int) error {
-	exists, err := Exists(pid)
+	return waitExit(ctx, interval, count, func() (bool, error) { return Exists(pid) })
+}
+
+func WaitGroupExit(ctx context.Context, pgid int, interval time.Duration, count int) error {
+	return waitExit(ctx, interval, count, func() (bool, error) { return groupExists(pgid) })
+}
+
+func waitExit(ctx context.Context, interval time.Duration, count int, exists func() (bool, error)) error {
+	if interval <= 0 {
+		return errs.Errorf("invalid wait interval: %s", interval)
+	}
+
+	ok, err := exists()
 	if err != nil {
 		return err
 	}
-	if !exists {
+	if !ok {
 		return nil
 	}
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	inf := false
-	if count == 0 {
-		inf = true
-	}
-
+	inf := count == 0
 	for {
 		select {
 		case <-ticker.C:
-			exists, err = Exists(pid)
+			ok, err = exists()
 			if err != nil {
 				return err
 			}
-			if !exists {
+			if !ok {
 				return nil
 			}
 		case <-ctx.Done():
@@ -140,7 +153,7 @@ func CalcProcessesCPUPercent(ctx context.Context, interval time.Duration, ps ...
 	for _, p := range ps {
 		eg.Go(func() error {
 			cpuPercent, err := p.PercentWithContext(ctx, interval)
-			if errors.Is(err, os.ErrNotExist) {
+			if isProcNotExist(err) {
 				return nil
 			}
 			if err != nil {
@@ -164,7 +177,7 @@ func CalcProcessesMemoryUsage(ps ...*process.Process) (uint64, error) {
 	var totalMemory uint64
 	for _, p := range ps {
 		memInfo, err := p.MemoryInfo()
-		if errors.Is(err, os.ErrNotExist) {
+		if isProcNotExist(err) {
 			continue
 		}
 		if err != nil {
@@ -197,7 +210,7 @@ func pidsToProcess(ctx context.Context, skipNotExists bool, pids ...int) ([]*pro
 	for _, pid := range pids {
 		p, err := process.NewProcessWithContext(ctx, int32(pid))
 		if err != nil {
-			if skipNotExists && errors.Is(err, process.ErrorProcessNotRunning) {
+			if skipNotExists && isProcNotExist(err) {
 				continue
 			}
 			return nil, err
