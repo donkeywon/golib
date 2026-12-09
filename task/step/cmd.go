@@ -1,7 +1,6 @@
 package step
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"os/exec"
@@ -13,6 +12,7 @@ import (
 	"github.com/donkeywon/golib/kvs"
 	"github.com/donkeywon/golib/plugin"
 	"github.com/donkeywon/golib/util/cmds"
+	"github.com/donkeywon/golib/util/iou"
 	"github.com/donkeywon/golib/util/v"
 	"github.com/rs/zerolog"
 )
@@ -83,15 +83,15 @@ func (c *CmdStep) Run(ctx context.Context) error {
 	}
 
 	var (
-		stdoutBuf *bytes.Buffer
-		stderrBuf *bytes.Buffer
+		stdoutBuf *iou.KeepLastWriter
+		stderrBuf *iou.KeepLastWriter
 	)
 	if c.cfg.DumpStdout {
-		stdoutBuf = bytes.NewBuffer(nil)
+		stdoutBuf = iou.NewKeepLastWriter(1024 * 1024)
 		opts = append(opts, cmds.DumpStdout(stdoutBuf))
 	}
 	if c.cfg.DumpStderr {
-		stderrBuf = bytes.NewBuffer(nil)
+		stderrBuf = iou.NewKeepLastWriter(1024 * 1024)
 		opts = append(opts, cmds.DumpStderr(stderrBuf))
 	}
 

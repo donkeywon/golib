@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"os/exec"
-	"slices"
 
 	"github.com/donkeywon/golib/errs"
 	"github.com/donkeywon/golib/util/cmds"
+	"github.com/donkeywon/golib/util/iou"
 	"github.com/rs/zerolog"
 )
 
@@ -50,7 +50,7 @@ func (c *cmdWorker) Run(ctx context.Context) (err error) {
 		cmd.Stdout = c.Writer()
 	}
 	cmds.WithOptions(cmd, c.opts...)
-	stderrBuf := newKeepLastWriter(8 * 1024)
+	stderrBuf := iou.NewKeepLastWriter(1024 * 1024)
 	cmds.WithOptions(cmd, cmds.DumpStderr(stderrBuf))
 
 	err = cmd.Run()
@@ -85,51 +85,3 @@ func (c *cmdWorker) Run(ctx context.Context) (err error) {
 func (c *cmdWorker) SupportZeroCopy() bool {
 	return true
 }
-
-type keepLastWriter struct {
-	offset    int64
-	b         []byte
-	written   int64
-	overwrite bool
-}
-
-func newKeepLastWriter(n int64) *keepLastWriter {
-	if n == 0 {
-		panic("keepLastWriter: zero length")
-	}
-	return &keepLastWriter{b: make([]byte, n)}
-}
-
-func (l *keepLastWriter) Write(p []byte) (n int, err error) {
-	if len(p) == 0 {
-		return
-	}
-
-	for len(p) > 0 {
-		nc := copy(l.b[l.offset:], p)
-		n += nc
-		l.offset += int64(nc)
-		l.written += int64(nc)
-		if l.offset == int64(len(l.b)) {
-			l.overwrite = true
-			l.offset = 0
-		}
-
-		p = p[nc:]
-	}
-	return
-}
-
-func (l *keepLastWriter) Bytes() []byte {
-	if !l.overwrite {
-		return l.b[:l.offset]
-	}
-
-	if l.offset == 0 {
-		return l.b
-	}
-
-	return slices.Concat(l.b[l.offset:], l.b[:l.offset])
-}
-
-func (l *keepLastWriter) Truncated() bool { return l.written > int64(len(l.b)) }

@@ -8,7 +8,9 @@ import (
 	"github.com/donkeywon/golib/errs"
 )
 
-var defaultClient = func() *http.Client {
+var defaultClient = newDefaultClient()
+
+func newDefaultClient() *http.Client {
 	base, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
 		return http.DefaultClient
@@ -21,7 +23,7 @@ var defaultClient = func() *http.Client {
 	tr.ResponseHeaderTimeout = 15 * time.Second
 
 	return &http.Client{Transport: tr}
-}()
+}
 
 func Get(ctx context.Context, url string, opts ...Option) error {
 	return Do(ctx, http.MethodGet, url, opts...)
