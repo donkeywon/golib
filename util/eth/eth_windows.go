@@ -1,72 +1,80 @@
+//go:build windows
+
 package eth
 
 import (
-	"bufio"
-	"bytes"
 	"context"
-	"fmt"
-	"os/exec"
-	"strconv"
-	"strings"
+	"errors"
+	"math"
+	"unsafe"
 
 	"github.com/donkeywon/golib/errs"
+	"golang.org/x/sys/windows"
 )
 
-// GetNicSpeed
-// get nic speed in Mbps.
 func GetNicSpeed(ctx context.Context, nic string) (int, error) {
-	c := exec.CommandContext(ctx, "powershell", "-Command", fmt.Sprintf(`[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-NetAdapter | Where-Object { $_.Name -eq "%s" } | ForEach-Object { "$($_.Name)|$($_.LinkSpeed)" }`, nic))
-
-	stdoutBuf := bytes.NewBuffer(nil)
-	c.Stdout = stdoutBuf
-
-	err := c.Run()
-	if err != nil {
-		return 0, errs.Wrap(err, "exec Get-NetAdapter failed")
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	if nic == "" {
+		return 0, errs.Errorf("nic is empty")
 	}
 
-	stdout := stdoutBuf.String()
+	const (
+		flags = windows.GAA_FLAG_SKIP_UNICAST |
+			windows.GAA_FLAG_SKIP_ANYCAST |
+			windows.GAA_FLAG_SKIP_MULTICAST |
+			windows.GAA_FLAG_SKIP_DNS_SERVER
+		maxRetries = 5
+	)
 
-	scanner := bufio.NewScanner(strings.NewReader(stdout))
-	nicPrefix := nic + "|"
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, nicPrefix) {
+	var buf []byte
+	size := uint32(15000)
+	for i := 0; ; i++ {
+		buf = make([]byte, size)
+		err := windows.GetAdaptersAddresses(
+			windows.AF_UNSPEC,
+			flags,
+			0,
+			(*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0])),
+			&size,
+		)
+		if err == nil {
+			if size == 0 {
+				return 0, errs.Errorf("nic not found: %s", nic)
+			}
+			break
+		}
+		if !errors.Is(err, windows.ERROR_BUFFER_OVERFLOW) {
+			return 0, errs.Wrap(err, "GetAdaptersAddresses failed")
+		}
+		if size <= uint32(len(buf)) {
+			return 0, errs.Wrap(err, "GetAdaptersAddresses buffer size did not grow")
+		}
+		if i+1 >= maxRetries {
+			return 0, errs.Wrap(err, "GetAdaptersAddresses exceeded max retries")
+		}
+	}
+
+	for aa := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0])); aa != nil; aa = aa.Next {
+		if windows.UTF16PtrToString(aa.FriendlyName) != nic {
 			continue
 		}
-		if !strings.HasSuffix(line, "bps") {
-			continue
+		speedBps := aa.TransmitLinkSpeed
+		if speedBps == 0 || speedBps == math.MaxUint64 {
+			speedBps = aa.ReceiveLinkSpeed
 		}
-
-		split := strings.SplitN(line, "|", 2)
-		speedSplit := strings.SplitN(split[1], " ", 2)
-		speed, err := strconv.ParseInt(speedSplit[0], 10, 64)
-		if err != nil {
-			return 0, errs.Wrapf(err, "parse nic speed failed")
+		if speedBps == 0 || speedBps == math.MaxUint64 {
+			return 0, errs.Errorf("nic %s link speed unknown or down", nic)
 		}
-		switch speedSplit[1] {
-		case "Gbps":
-			return int(speed * 1000), nil
-		case "Mbps":
-			return int(speed), nil
-		case "Kbps":
-			if speed < 1000 {
-				return 1, nil
-			}
-			return int(speed / 1000), nil
-		case "bps":
-			if speed < 1000000 {
-				return 1, nil
-			}
-			return int(speed / 1000000), nil
-		default:
-			return 0, errs.Errorf("unknown nic speed unit: %s", line)
+		speedMbps := speedBps / 1_000_000
+		if speedMbps == 0 || speedMbps > math.MaxInt {
+			return 0, errs.Errorf("nic %s invalid link speed: %d bps", nic, speedBps)
 		}
+		return int(speedMbps), nil
 	}
 
-	if scanner.Err() != nil {
-		return 0, errs.Wrap(scanner.Err(), "scan Get-NetAdapter stdout failed")
-	}
-
-	return 0, errs.Errorf("nic speed not found in Get-NetAdapter stdout: %s", stdout)
+	return 0, errs.Errorf("nic not found: %s", nic)
 }
