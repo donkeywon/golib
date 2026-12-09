@@ -8,6 +8,21 @@ import (
 	"github.com/donkeywon/golib/errs"
 )
 
+var defaultClient = func() *http.Client {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return http.DefaultClient
+	}
+	tr := base.Clone()
+
+	tr.MaxIdleConns = 256
+	tr.MaxIdleConnsPerHost = 64
+	tr.MaxConnsPerHost = 128
+	tr.ResponseHeaderTimeout = 15 * time.Second
+
+	return &http.Client{Transport: tr}
+}()
+
 func Get(ctx context.Context, url string, opts ...Option) error {
 	return Do(ctx, http.MethodGet, url, opts...)
 }
@@ -81,11 +96,11 @@ func TraceTimeout(ctx context.Context, timeout time.Duration, url string, opts .
 }
 
 func Do(ctx context.Context, method string, url string, opts ...Option) error {
-	return DoWithClient(ctx, method, url, http.DefaultClient, opts...)
+	return DoWithClient(ctx, method, url, defaultClient, opts...)
 }
 
 func DoTimeout(ctx context.Context, timeout time.Duration, method string, url string, opts ...Option) error {
-	return DoWithClientTimeout(ctx, timeout, method, url, http.DefaultClient, opts...)
+	return DoWithClientTimeout(ctx, timeout, method, url, defaultClient, opts...)
 }
 
 func DoWithClient(ctx context.Context, method string, url string, client *http.Client, opts ...Option) error {

@@ -130,7 +130,7 @@ func ReqToJSON(r *http.Request, obj any) error {
 
 func ReqToXML(r *http.Request, obj any) error {
 	err := xml.NewDecoder(r.Body).Decode(obj)
-	if err == io.EOF {
+	if errors.Is(err, io.EOF) {
 		return nil
 	}
 	return err
@@ -138,7 +138,7 @@ func ReqToXML(r *http.Request, obj any) error {
 
 func ReqToYAML(r *http.Request, obj any) error {
 	err := yaml.NewDecoder(r.Body).Decode(obj)
-	if err == io.EOF {
+	if errors.Is(err, io.EOF) {
 		return nil
 	}
 	return err

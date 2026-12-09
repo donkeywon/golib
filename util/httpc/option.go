@@ -81,7 +81,16 @@ func WithHeaderMap(h map[string]string) Option {
 }
 
 func WithBody(body []byte) Option {
-	return WithBodyReader(bytes.NewReader(body))
+	return ReqOptionFunc(func(r *http.Request) error {
+		setBodyBytes(r, body)
+		return nil
+	})
+}
+
+func setBodyBytes(r *http.Request, bs []byte) {
+	r.Body = io.NopCloser(bytes.NewReader(bs))
+	r.ContentLength = int64(len(bs))
+	r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bs)), nil }
 }
 
 type hasLen interface {
@@ -145,8 +154,7 @@ func WithBodyMarshal(v any, contentType string, marshal func(v any) ([]byte, err
 			return errs.Wrap(err, "marshal request body failed")
 		}
 		r.Header.Set(httpu.HeaderContentType, contentType)
-		r.Body = io.NopCloser(bytes.NewReader(bs))
-		r.ContentLength = int64(len(bs))
+		setBodyBytes(r, bs)
 		return nil
 	})
 }
@@ -157,9 +165,8 @@ func WithBodyForm(form url.Values) Option {
 			return nil
 		}
 		s := form.Encode()
-		r.Body = io.NopCloser(strings.NewReader(s))
 		r.Header.Set(httpu.HeaderContentType, httpu.MIMEPOSTForm)
-		r.ContentLength = int64(len(s))
+		setBodyBytes(r, []byte(s))
 		return nil
 	})
 }
@@ -180,7 +187,7 @@ func CheckStatusCode(checkFailedBodyWriter io.Writer, statusCode *int, expectedS
 		err = StatusCodeError(resp.StatusCode)
 		if checkFailedBodyWriter != nil {
 			_, e := io.Copy(checkFailedBodyWriter, resp.Body)
-			if e == io.EOF {
+			if errors.Is(e, io.EOF) {
 				e = nil
 			}
 			if e != nil {
@@ -205,7 +212,7 @@ func CheckStatusCodeRange(checkFailedBodyWriter io.Writer, statusCode *int, min,
 		err = StatusCodeError(resp.StatusCode)
 		if checkFailedBodyWriter != nil {
 			_, e := io.Copy(checkFailedBodyWriter, resp.Body)
-			if e == io.EOF {
+			if errors.Is(e, io.EOF) {
 				e = nil
 			}
 			if e != nil {
@@ -260,7 +267,7 @@ func ToBytes(n *int, b []byte) Option {
 		} else {
 			*n, err = iou.ReadFill(b, r.Body)
 		}
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			err = nil
 		}
 		if err != nil {

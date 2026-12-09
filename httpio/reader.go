@@ -98,21 +98,24 @@ func NewReader(ctx context.Context, url string, opts ...Option) *Reader {
 		r.c = r.opt.client
 		r.withClient = true
 	} else {
-		trans := &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
-			DialContext: defaultTransportDialContext(&net.Dialer{
-				Timeout:   30 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}),
-			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          1,
-			MaxIdleConnsPerHost:   1,
-			MaxConnsPerHost:       1,
-			ResponseHeaderTimeout: defaultResponseHeaderTimeout,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
+		var trans *http.Transport
+		if base, ok := http.DefaultTransport.(*http.Transport); ok {
+			trans = base.Clone()
+		} else {
+			trans = &http.Transport{
+				Proxy:                 http.ProxyFromEnvironment,
+				DialContext:           defaultTransportDialContext(&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}),
+				ForceAttemptHTTP2:     true,
+				IdleConnTimeout:       90 * time.Second,
+				TLSHandshakeTimeout:   10 * time.Second,
+				ExpectContinueTimeout: 1 * time.Second,
+			}
 		}
+		trans.MaxIdleConns = 4
+		trans.MaxIdleConnsPerHost = 4
+		trans.MaxConnsPerHost = 4
+		trans.ResponseHeaderTimeout = defaultResponseHeaderTimeout
+
 		if r.opt.responseHeaderTimeout > 0 {
 			trans.ResponseHeaderTimeout = r.opt.responseHeaderTimeout
 		}
