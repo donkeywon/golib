@@ -20,14 +20,18 @@ func init() {
 	plugin.Reg(TypeHost, func() RxTxRateLimiter { return NewHost() }, NewHostCfg)
 }
 
-const TypeHost Type = "host"
+const (
+	TypeHost Type = "host"
+
+	bytesPerMB = 1 << 20
+)
 
 type HostCfg struct {
 	Nic             string `json:"nic"              yaml:"nic"             validate:"required"`
 	MonitorInterval int    `json:"monitor_interval" yaml:"monitorInterval" validate:"gt=0"`
-	MaxPercent      int    `json:"max_percent"      yaml:"maxPercent"      validate:"gte=0,lte=100"`
-	MaxMBps         int    `json:"max_mbps"         yaml:"maxMBps"         validate:"gte=0"`
-	MinMBps         int    `json:"min_mbps"         yaml:"minMBps"         validate:"gte=0"`
+	MaxPercent      int    `json:"max_percent"      yaml:"maxPercent"      validate:"gt=0,lte=100"`
+	MaxMBps         int    `json:"max_mbps"         yaml:"maxMBps"         validate:"gt=0"`
+	MinMBps         int    `json:"min_mbps"         yaml:"minMBps"         validate:"gt=0,ltefield=MaxMBps"`
 }
 
 func NewHostCfg() HostCfg {
@@ -37,8 +41,10 @@ func NewHostCfg() HostCfg {
 type Host struct {
 	cfg HostCfg
 
-	nicSpeedMBps int
-	maxMBps      int
+	nicSpeedMBps  int
+	nicSpeedMBpsF float64
+	maxMBps       float64
+	minMBps       float64
 
 	rxRL *rate.Limiter
 	txRL *rate.Limiter
@@ -50,12 +56,14 @@ type Host struct {
 	selfRxSpeedMBps float64
 	selfTxSpeedMBps float64
 
-	lastNicRxBytes uint64
-	lastNicTxBytes uint64
+	hasLastNicStats bool
+	lastNicRxBytes  uint64
+	lastNicTxBytes  uint64
 
 	l         *zerolog.Logger
 	closed    chan struct{}
 	closeOnce sync.Once
+	wg        sync.WaitGroup
 }
 
 func NewHost() *Host {
@@ -87,20 +95,32 @@ func (h *Host) Init(ctx context.Context) error {
 	}
 
 	h.nicSpeedMBps = nicSpeedMbps / 8
-	h.maxMBps = min(h.nicSpeedMBps*h.cfg.MaxPercent/100, h.cfg.MaxMBps)
+	h.nicSpeedMBpsF = float64(nicSpeedMbps) / 8.0
+	h.maxMBps = min(h.nicSpeedMBpsF*float64(h.cfg.MaxPercent)/100.0, float64(h.cfg.MaxMBps))
+	burst := int(h.maxMBps * bytesPerMB)
+	if h.maxMBps <= 0 || burst <= 0 {
+		return errs.Errorf("max rate limit must gt 0")
+	}
+	h.minMBps = min(float64(h.cfg.MinMBps), h.maxMBps)
 
-	h.rxRL = rate.NewLimiter(rate.Limit(h.maxMBps*1048576), h.maxMBps*1048576)
-	h.txRL = rate.NewLimiter(rate.Limit(h.maxMBps*1048576), h.maxMBps*1048576)
+	h.rxRL = rate.NewLimiter(rate.Limit(h.maxMBps*bytesPerMB), burst)
+	h.txRL = rate.NewLimiter(rate.Limit(h.maxMBps*bytesPerMB), burst)
 
-	h.l.Info().Str("nic_speed", i2MBps(h.nicSpeedMBps)).Str("max", i2MBps(h.maxMBps)).Str("min", i2MBps(h.cfg.MinMBps)).Msg("nic rate limit info")
+	h.l.Info().
+		Str("nic_speed", f2MBps(h.nicSpeedMBpsF)).
+		Str("max", f2MBps(h.maxMBps)).
+		Str("min", f2MBps(h.minMBps)).
+		Msg("nic rate limit info")
 
-	go h.monitor()
+	h.wg.Add(1)
+	go h.monitor(ctx)
 
 	return nil
 }
 
 func (h *Host) Close() error {
 	h.closeOnce.Do(func() { close(h.closed) })
+	h.wg.Wait()
 	return nil
 }
 
@@ -140,65 +160,104 @@ func (h *Host) TxWaitN(ctx context.Context, n int, timeout time.Duration) error 
 	return err
 }
 
-func (h *Host) monitor() {
+func (h *Host) monitor(ctx context.Context) {
+	defer h.wg.Done()
+
+	select {
+	case <-ctx.Done():
+		return
+	case <-h.closed:
+		return
+	default:
+	}
+
+	h.sampleBaseline(ctx)
+
 	interval := time.Duration(h.cfg.MonitorInterval) * time.Second
 	t := time.NewTicker(interval)
 	defer t.Stop()
+
 	nic := h.cfg.Nic
 	for {
 		select {
+		case <-ctx.Done():
+			return
 		case <-h.closed:
 			return
 		case <-t.C:
 			h.monitorSelfSpeed()
 
-			stats, err := net.IOCounters(true)
+			stats, err := net.IOCountersWithContext(ctx, true)
 			if err != nil {
-				h.setRxTxLimit(float64(h.cfg.MinMBps), float64(h.cfg.MinMBps))
-				h.l.Error().Err(err).Str("min_limit", i2MBps(h.cfg.MinMBps)).Msg("get nic stats fail, use min limit")
-				continue
-			}
-
-			var i int
-			for i = range stats {
-				if stats[i].Name == nic {
-					break
+				if ctx.Err() != nil {
+					return
 				}
-			}
-			if i == len(stats) {
-				h.setRxTxLimit(float64(h.cfg.MinMBps), float64(h.cfg.MinMBps))
-				h.l.Error().Str("nic", nic).Str("min_limit", i2MBps(h.cfg.MinMBps)).Any("stats", stats).Msg("nic stats not found, use min limit")
+				h.setRxTxLimit(h.minMBps, h.minMBps)
+				h.l.Error().Err(err).Str("min_limit", f2MBps(h.minMBps)).Msg("get nic stats fail, use min limit")
 				continue
 			}
 
-			h.handleNetDevStats(&stats[i])
+			stat := findNicStat(stats, nic)
+			if stat == nil {
+				h.setRxTxLimit(h.minMBps, h.minMBps)
+				h.l.Error().Str("nic", nic).Str("min_limit", f2MBps(h.minMBps)).Any("stats", stats).Msg("nic stats not found, use min limit")
+				continue
+			}
+
+			h.handleNetDevStats(stat)
 		}
 	}
+}
+
+func (h *Host) sampleBaseline(ctx context.Context) {
+	stats, err := net.IOCountersWithContext(ctx, true)
+	if err != nil {
+		return
+	}
+	stat := findNicStat(stats, h.cfg.Nic)
+	if stat == nil {
+		return
+	}
+	h.selfLastRxPass = h.selfRxPass.Load()
+	h.selfLastTxPass = h.selfTxPass.Load()
+	h.lastNicRxBytes = stat.BytesRecv
+	h.lastNicTxBytes = stat.BytesSent
+	h.hasLastNicStats = true
+}
+
+func findNicStat(stats []net.IOCountersStat, nic string) *net.IOCountersStat {
+	for i := range stats {
+		if stats[i].Name == nic {
+			return &stats[i]
+		}
+	}
+	return nil
 }
 
 func (h *Host) monitorSelfSpeed() {
 	rxPass := h.selfRxPass.Load()
 	txPass := h.selfTxPass.Load()
-	h.selfRxSpeedMBps = float64(rxPass-h.selfLastRxPass) / 1048576 / float64(h.cfg.MonitorInterval)
-	h.selfTxSpeedMBps = float64(txPass-h.selfLastTxPass) / 1048576 / float64(h.cfg.MonitorInterval)
+	h.selfRxSpeedMBps = float64(rxPass-h.selfLastRxPass) / bytesPerMB / float64(h.cfg.MonitorInterval)
+	h.selfTxSpeedMBps = float64(txPass-h.selfLastTxPass) / bytesPerMB / float64(h.cfg.MonitorInterval)
 	h.selfLastRxPass = rxPass
 	h.selfLastTxPass = txPass
 }
 
 func (h *Host) setRxTxLimit(rxL float64, txL float64) {
-	h.rxRL.SetLimit(rate.Limit(rxL * 1048576))
-	h.txRL.SetLimit(rate.Limit(txL * 1048576))
+	h.rxRL.SetLimit(rate.Limit(rxL * bytesPerMB))
+	h.txRL.SetLimit(rate.Limit(txL * bytesPerMB))
 }
 
 func (h *Host) handleNetDevStats(stat *net.IOCountersStat) {
 	curNicRxBytes := stat.BytesRecv
 	curNicTxBytes := stat.BytesSent
 
-	if h.lastNicRxBytes == 0 || h.lastNicTxBytes == 0 {
-		h.setRxTxLimit(float64(h.cfg.MinMBps), float64(h.cfg.MinMBps))
-		h.l.Debug().Uint64("last_nic_rx_bytes", h.lastNicRxBytes).Uint64("last_nic_tx_bytes", h.lastNicTxBytes).Str("min", i2MBps(h.cfg.MinMBps)).Msg("last rx or tx is 0, use min limit")
+	if !h.hasLastNicStats {
+		h.setRxTxLimit(h.minMBps, h.minMBps)
+		h.l.Debug().Uint64("cur_nic_rx_bytes", curNicRxBytes).Uint64("cur_nic_tx_bytes", curNicTxBytes).Str("min", f2MBps(h.minMBps)).Msg("first nic stats sample, use min limit")
 		h.lastNicRxBytes = curNicRxBytes
 		h.lastNicTxBytes = curNicTxBytes
+		h.hasLastNicStats = true
 		return
 	}
 
@@ -217,18 +276,18 @@ func (h *Host) handleNetDevStats(stat *net.IOCountersStat) {
 		txSub = curNicTxBytes - h.lastNicTxBytes
 	}
 
-	rxMBps := float64(rxSub) / float64(1048576) / float64(h.cfg.MonitorInterval)
-	txMBps := float64(txSub) / float64(1048576) / float64(h.cfg.MonitorInterval)
-	rxLimit := calcLimit(rxMBps, float64(h.maxMBps), float64(h.cfg.MinMBps), float64(h.nicSpeedMBps), h.selfRxSpeedMBps)
-	txLimit := calcLimit(txMBps, float64(h.maxMBps), float64(h.cfg.MinMBps), float64(h.nicSpeedMBps), h.selfTxSpeedMBps)
+	rxMBps := float64(rxSub) / bytesPerMB / float64(h.cfg.MonitorInterval)
+	txMBps := float64(txSub) / bytesPerMB / float64(h.cfg.MonitorInterval)
+	rxLimit := calcLimit(rxMBps, h.maxMBps, h.minMBps, h.nicSpeedMBpsF, h.selfRxSpeedMBps)
+	txLimit := calcLimit(txMBps, h.maxMBps, h.minMBps, h.nicSpeedMBpsF, h.selfTxSpeedMBps)
 	h.l.Info().
-		Str("nic_speed", i2MBps(h.nicSpeedMBps)).
+		Str("nic_speed", f2MBps(h.nicSpeedMBpsF)).
 		Str("rx_speed", f2MBps(rxMBps)).
 		Str("tx_speed", f2MBps(txMBps)).
 		Str("rx_limit", f2MBps(rxLimit)).
 		Str("tx_limit", f2MBps(txLimit)).
-		Str("max", i2MBps(h.maxMBps)).
-		Str("min", i2MBps(h.cfg.MinMBps)).
+		Str("max", f2MBps(h.maxMBps)).
+		Str("min", f2MBps(h.minMBps)).
 		Uint64("nic_rx_bytes", curNicRxBytes).
 		Uint64("nic_tx_bytes", curNicTxBytes).
 		Msg("nic limit")
@@ -242,32 +301,15 @@ func f2MBps(f float64) string {
 	return fmt.Sprintf("%.3f MB/s", f)
 }
 
-func i2MBps(i int) string {
-	return fmt.Sprintf("%d MB/s", i)
-}
-
-func calcLimit(cur float64, max float64, min float64, nic float64, self float64) float64 {
-	// cur = self + others
-
-	// if cur is 95% of nic (in fact, cur is always close to nic but not equal, because cur is calculated),
-	// we think nic bandwidth is fully used, so I use min
-	nic = nic * 0.95
-	if cur >= nic {
-		return min
+func calcLimit(cur, maxLimit, minLimit, nic, self float64) float64 {
+	usable := nic * 0.95
+	others := max(cur-self, 0)
+	avail := usable - others
+	if avail <= minLimit {
+		return minLimit
 	}
-
-	// nic bandwidth is not fully used
-	// speedOthers is greater than nic - max; I use (nic-cur)/2,
-	speedOthers := cur - self
-	if speedOthers >= nic-max {
-		limit := (nic - cur) / 2
-		if limit <= min {
-			limit = min
-		}
-
-		return limit
+	if avail >= maxLimit {
+		return maxLimit
 	}
-
-	// speedOthers is smaller than nic - max，I can use max
-	return max
+	return avail
 }

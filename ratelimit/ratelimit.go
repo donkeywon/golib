@@ -3,6 +3,7 @@ package ratelimit
 import (
 	"context"
 	"encoding/json/v2"
+	"io"
 	"time"
 
 	"github.com/donkeywon/golib/errs"
@@ -18,6 +19,7 @@ var (
 )
 
 type RxTxRateLimiter interface {
+	io.Closer
 	Init(ctx context.Context) error
 	RxWaitN(ctx context.Context, n int, timeout time.Duration) error
 	TxWaitN(ctx context.Context, n int, timeout time.Duration) error

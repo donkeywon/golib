@@ -80,3 +80,5 @@ func (frl *Fixed) SetTxLimit(n int, burst int) {
 	frl.txRl.SetLimit(rate.Limit(n))
 	frl.txRl.SetBurst(burst)
 }
+
+func (frl *Fixed) Close() error { return nil }
