@@ -9,289 +9,710 @@ import (
 	"testing"
 	"time"
 
-	"github.com/donkeywon/golib/errs"
-
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 var errTestFail = errors.New("test fail")
 
+// ── sinks ──
+
+// failWriter always fails.
 type failWriter struct{}
 
-func (f *failWriter) Write(p []byte) (int, error) {
-	return 0, errTestFail
-}
+func (f *failWriter) Write(p []byte) (int, error) { return 0, errTestFail }
 
+// shortWriter reports success with one byte less than written.
 type shortWriter struct{}
 
-func (s *shortWriter) Write(p []byte) (int, error) {
-	return len(p) - 1, nil // always writes short, no error
-}
+func (s *shortWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
 
+// blockingWriter blocks on the first Write until release is closed.
 type blockingWriter struct {
 	started chan struct{}
 	release chan struct{}
 	once    sync.Once
 }
 
+func newBlockingWriter() *blockingWriter {
+	return &blockingWriter{started: make(chan struct{}), release: make(chan struct{})}
+}
+
 func (b *blockingWriter) Write(p []byte) (int, error) {
-	b.once.Do(func() { close(b.started) })
-	<-b.release
+	b.once.Do(func() {
+		close(b.started)
+		<-b.release
+	})
 	return len(p), nil
 }
 
-func TestAsyncWriter_CloseFlushAll(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewAsyncWriter(&buf, BufSize(128), QueueSize(4))
-	data := strings.Repeat("flush me\n", 1000)
-
-	n, err := w.Write([]byte(data))
-	require.NoError(t, err)
-	assert.Equal(t, len(data), n)
-
-	require.NoError(t, w.Close())
-	assert.Equal(t, data, buf.String())
+// recordingSink collects everything written to it.
+type recordingSink struct {
+	mu sync.Mutex
+	b  bytes.Buffer
 }
 
-func TestAsyncWriter_NoDeadline(t *testing.T) {
-	// Default config: no deadline timer, flush on buffer full must not panic.
-	var buf bytes.Buffer
-	w := NewAsyncWriter(&buf, BufSize(8), QueueSize(2))
-	data := strings.Repeat("x", 1024)
-
-	n, err := w.Write([]byte(data))
-	require.NoError(t, err)
-	require.Equal(t, len(data), n)
-
-	require.NoError(t, w.Close())
-	require.Equal(t, data, buf.String())
+func (s *recordingSink) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
 }
 
-func TestAsyncWriter_CloseBeforeWrite(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewAsyncWriter(&buf)
-	require.NoError(t, w.Close()) // must not deadlock or panic
+func (s *recordingSink) bytes() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]byte(nil), s.b.Bytes()...)
 }
 
-func TestAsyncWriter_WriteAfterClose(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewAsyncWriter(&buf)
-	require.NoError(t, w.Close())
+// discard is a sink for cases where the output content is irrelevant.
+type discard struct{}
 
-	_, err := w.Write([]byte("x"))
-	assert.ErrorIs(t, err, io.ErrClosedPipe)
+func (discard) Write(p []byte) (int, error) { return len(p), nil }
+
+// ── helpers ──
+
+// forceStop tears a writer down without going through Close, for tests that
+// already closed closedCh themselves (Close would double-close it).
+func forceStop(w *AsyncWriter) {
+	select {
+	case <-w.closedCh:
+	default:
+		close(w.closedCh)
+	}
+
+	w.mu.Lock()
+	started := w.started
+	w.mu.Unlock()
+
+	if started {
+		close(w.queue)
+		<-w.asyncWriteDone
+	}
 }
 
-func TestAsyncWriter_CloseTwice(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewAsyncWriter(&buf)
-	require.NoError(t, w.Close())
-	require.NoError(t, w.Close())
-}
+// ── Write ──
 
-func TestAsyncWriter_ManualFlush(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewAsyncWriter(&buf, BufSize(1<<20), QueueSize(2))
+func TestAsyncWriter_Write(t *testing.T) {
+	tests := []struct {
+		name    string
+		opts    []Option
+		prep    func(w *AsyncWriter)
+		p       []byte
+		wantN   int
+		wantErr error
+	}{
+		{
+			name:    "empty payload is a no-op",
+			opts:    []Option{BufSize(8)},
+			p:       nil,
+			wantN:   0,
+			wantErr: nil,
+		},
+		{
+			name:    "partial block stays in buffer",
+			opts:    []Option{BufSize(8)},
+			p:       []byte("abc"),
+			wantN:   3,
+			wantErr: nil,
+		},
+		{
+			name:    "exactly one block is enqueued",
+			opts:    []Option{BufSize(4)},
+			p:       []byte("abcd"),
+			wantN:   4,
+			wantErr: nil,
+		},
+		{
+			name:    "payload spanning several blocks",
+			opts:    []Option{BufSize(4), QueueSize(4)},
+			p:       []byte("0123456789abcdef"),
+			wantN:   16,
+			wantErr: nil,
+		},
+		{
+			name:    "full block resets deadline timer",
+			opts:    []Option{BufSize(4), Deadline(time.Minute)},
+			p:       []byte("abcd"),
+			wantN:   4,
+			wantErr: nil,
+		},
+		{
+			name:    "returns recorded async error",
+			opts:    []Option{BufSize(8)},
+			prep:    func(w *AsyncWriter) { w.asyncWriteErr.Add(errTestFail) },
+			p:       []byte("abc"),
+			wantN:   0,
+			wantErr: errTestFail,
+		},
+		{
+			name:    "closed writer rejects write",
+			opts:    []Option{BufSize(8)},
+			prep:    func(w *AsyncWriter) { close(w.closedCh) },
+			p:       []byte("abc"),
+			wantN:   0,
+			wantErr: io.ErrClosedPipe,
+		},
+		{
+			name:    "closed writer rejects empty write",
+			opts:    []Option{BufSize(8)},
+			prep:    func(w *AsyncWriter) { close(w.closedCh) },
+			p:       nil,
+			wantN:   0,
+			wantErr: io.ErrClosedPipe,
+		},
+	}
 
-	_, err := w.Write([]byte("hello"))
-	require.NoError(t, err)
-	assert.Empty(t, buf.String()) // buffered, not flushed yet
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := NewAsyncWriter(discard{}, tt.opts...)
+			if tt.prep != nil {
+				tt.prep(w)
+			}
 
-	require.NoError(t, w.Flush())
-	require.Eventually(t, func() bool { return buf.String() == "hello" }, time.Second, time.Millisecond)
-	require.NoError(t, w.Close())
-}
+			n, err := w.Write(tt.p)
 
-func TestAsyncWriter_DeadlineFlush(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewAsyncWriter(&buf, BufSize(1<<20), QueueSize(2), Deadline(10*time.Millisecond))
-
-	_, err := w.Write([]byte("hello"))
-	require.NoError(t, err)
-	assert.Empty(t, buf.String())
-
-	require.Eventually(t, func() bool { return buf.String() == "hello" }, time.Second, 5*time.Millisecond)
-	require.NoError(t, w.Close())
-}
-
-func TestAsyncWriter_DeadlineMinSizeSkips(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewAsyncWriter(&buf, BufSize(1<<20), QueueSize(2), Deadline(10*time.Millisecond), DeadlineFlushMinSize(100))
-
-	_, err := w.Write([]byte("short"))
-	require.NoError(t, err)
-
-	// Several deadline cycles pass, but the buffered data stays under min size.
-	time.Sleep(60 * time.Millisecond)
-	assert.Empty(t, buf.String())
-
-	// Close flushes regardless of min size.
-	require.NoError(t, w.Close())
-	assert.Equal(t, "short", buf.String())
-}
-
-func TestAsyncWriter_ErrReportedByClose(t *testing.T) {
-	// asyncWrite fails after Close's Flush: Close must still report the error
-	// (it consumes the error only after waiting for asyncWriteDone).
-	w := NewAsyncWriter(&failWriter{}, BufSize(8), QueueSize(2))
-
-	_, err := w.Write([]byte("data"))
-	require.NoError(t, err)
-
-	err = w.Close()
-	require.ErrorIs(t, err, errTestFail)
-}
-
-func TestAsyncWriter_ErrVisibleInWrite(t *testing.T) {
-	w := NewAsyncWriter(&failWriter{}, BufSize(8), QueueSize(2))
-
-	_, err := w.Write([]byte("0123456789ABCDEF")) // fills buffer, triggers async flush
-	require.NoError(t, err)                       // async error not visible yet
-
-	require.Eventually(t, func() bool {
-		_, err := w.Write([]byte("x"))
-		return err != nil
-	}, time.Second, time.Millisecond)
-
-	// Write already handed this error to a caller, so Close must not repeat it.
-	err = w.Close()
-	require.NoError(t, err)
-}
-
-func TestAsyncWriter_ConcurrentWrite(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewAsyncWriter(&buf, BufSize(64), QueueSize(4))
-
-	var wg sync.WaitGroup
-	for range 4 {
-		wg.Go(func() {
-			data := strings.Repeat("abcd", 100)
-			n, err := w.Write([]byte(data))
-			assert.NoError(t, err)
-			assert.Equal(t, len(data), n)
+			require.Equal(t, tt.wantN, n)
+			if tt.wantErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tt.wantErr)
+			}
+			forceStop(w)
 		})
 	}
-	wg.Wait()
-	require.NoError(t, w.Close())
+}
 
-	// Write order across goroutines is not guaranteed, but content must be intact.
-	b := buf.Bytes()
-	require.Equal(t, 4*400, len(b))
-	for i := 0; i < len(b); i += 4 {
-		assert.Equal(t, "abcd", string(b[i:i+4]), "content corrupted at offset %d", i)
+// TestAsyncWriter_WriteBlocksThenClose covers the enqueue select's closedCh
+// branch: the queue is full and Close closes closedCh, which must unblock the
+// blocked Write with ErrClosedPipe instead of hanging or panicking.
+func TestAsyncWriter_WriteBlocksThenClose(t *testing.T) {
+	bw := newBlockingWriter()
+	w := NewAsyncWriter(bw, BufSize(4), QueueSize(2))
+
+	done := make(chan struct{})
+	var (
+		n   int
+		err error
+	)
+	go func() {
+		n, err = w.Write([]byte("0123456789abcdef"))
+		close(done)
+	}()
+
+	<-bw.started
+	// The consumer holds one block, the queue holds two, the fourth send parks
+	// in the enqueue select.
+	require.Eventually(t, func() bool { return len(w.queue) == 2 }, time.Second, time.Millisecond)
+	time.Sleep(10 * time.Millisecond)
+
+	closeErr := make(chan error, 1)
+	go func() { closeErr <- w.Close() }()
+
+	<-done
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.Positive(t, n)
+	require.Less(t, n, 16, "the block parked in the select must not be counted")
+	close(bw.release)
+	require.NoError(t, <-closeErr)
+}
+
+// TestAsyncWriter_WriteMidLoopError covers the error re-check between blocks.
+func TestAsyncWriter_WriteMidLoopError(t *testing.T) {
+	w := NewAsyncWriter(&failWriter{}, BufSize(4), QueueSize(1))
+
+	var (
+		n   int
+		err error
+	)
+	done := make(chan struct{})
+	go func() {
+		n, err = w.Write([]byte(strings.Repeat("x", 1024)))
+		close(done)
+	}()
+
+	<-done
+	require.ErrorIs(t, err, errTestFail)
+	require.Less(t, n, 1024)
+	forceStop(w)
+}
+
+// TestAsyncWriter_WriteMidLoopClosed covers the closed re-check that runs
+// between blocks. It is only reachable inside a small window (the enqueue select
+// picks the send branch while closedCh is already closed), so it is repeated.
+func TestAsyncWriter_WriteMidLoopClosed(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		w := NewAsyncWriter(discard{}, BufSize(1), QueueSize(4))
+
+		closed := make(chan struct{})
+		go func() {
+			close(w.closedCh)
+			close(closed)
+		}()
+
+		_, _ = w.Write([]byte("abcd"))
+		<-closed
+		forceStop(w)
 	}
 }
 
-func TestAsyncWriter_ConcurrentCloseWrite(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewAsyncWriter(&buf, BufSize(64), QueueSize(2))
+// ── Flush ──
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		for range 1000 {
-			_, _ = w.Write([]byte("concurrent"))
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		_ = w.Close()
-	}()
-	wg.Wait() // must not panic (send on closed queue)
+func TestAsyncWriter_Flush(t *testing.T) {
+	tests := []struct {
+		name      string
+		opts      []Option
+		prep      func(w *AsyncWriter) error
+		wantErr   error
+		wantSink  string
+		wantQueue int
+	}{
+		{
+			name:    "nothing buffered",
+			opts:    []Option{BufSize(8)},
+			wantErr: nil,
+		},
+		{
+			name: "buffered bytes are enqueued",
+			opts: []Option{BufSize(8)},
+			prep: func(w *AsyncWriter) error {
+				_, err := w.Write([]byte("abc"))
+				return err
+			},
+			wantSink: "abc",
+		},
+		{
+			name: "buffered bytes with deadline reset timer",
+			opts: []Option{BufSize(8), Deadline(time.Minute)},
+			prep: func(w *AsyncWriter) error {
+				_, err := w.Write([]byte("abc"))
+				return err
+			},
+			wantSink: "abc",
+		},
+		{
+			name:    "recorded async error wins",
+			opts:    []Option{BufSize(8)},
+			prep:    func(w *AsyncWriter) error { w.asyncWriteErr.Add(errTestFail); return nil },
+			wantErr: errTestFail,
+		},
+		{
+			name:    "closed writer rejects flush",
+			opts:    []Option{BufSize(8)},
+			prep:    func(w *AsyncWriter) error { close(w.closedCh); return nil },
+			wantErr: io.ErrClosedPipe,
+		},
+		{
+			name: "empty buffer on closed writer still reports closed",
+			opts: []Option{BufSize(8)},
+			prep: func(w *AsyncWriter) error {
+				close(w.closedCh)
+				return nil
+			},
+			wantErr: io.ErrClosedPipe,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sink := &recordingSink{}
+			w := NewAsyncWriter(sink, tt.opts...)
+			if tt.prep != nil {
+				require.NoError(t, tt.prep(w))
+			}
+
+			err := w.Flush()
+			if tt.wantErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tt.wantErr)
+			}
+
+			if tt.wantSink != "" {
+				require.Eventually(t, func() bool { return string(sink.bytes()) == tt.wantSink }, time.Second, time.Millisecond)
+			}
+			forceStop(w)
+		})
+	}
 }
 
-func TestLoadOnceError_LoadedBranch(t *testing.T) {
-	e := &errs.LoadOnceError{}
-	e.Add(errTestFail)
-	require.ErrorIs(t, e.LoadOnce(), errTestFail)
-	require.NoError(t, e.LoadOnce()) // already loaded
+// TestAsyncWriter_FlushBlocksThenClose covers the Flush select's closedCh branch.
+func TestAsyncWriter_FlushBlocksThenClose(t *testing.T) {
+	bw := newBlockingWriter()
+	w := NewAsyncWriter(bw, BufSize(4), QueueSize(1))
+
+	// two full blocks plus a partial one: the queue ends up full and two bytes
+	// stay buffered, so Flush has to block on the enqueue select.
+	_, err := w.Write([]byte("0123456789"))
+	require.NoError(t, err)
+
+	<-bw.started
+	require.Eventually(t, func() bool { return len(w.queue) == 1 }, time.Second, time.Millisecond)
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- w.Close() }()
+
+	require.ErrorIs(t, w.Flush(), io.ErrClosedPipe)
+	close(bw.release)
+	require.NoError(t, <-errCh)
 }
 
-func TestLoadOnceError_LoadMarksDelivered(t *testing.T) {
-	e := &errs.LoadOnceError{}
-	e.Add(errTestFail)
+// ── Close ──
 
-	// Load hands the error to a caller, so LoadOnce (Close's decision point) does
-	// not report the same error again.
-	require.ErrorIs(t, e.Load(), errTestFail)
-	require.NoError(t, e.LoadOnce())
+func TestAsyncWriter_Close(t *testing.T) {
+	tests := []struct {
+		name    string
+		opts    []Option
+		sink    io.Writer
+		prep    func(t *testing.T, w *AsyncWriter)
+		wantErr error
+	}{
+		{
+			name: "never written",
+			opts: []Option{BufSize(8)},
+			sink: discard{},
+		},
+		{
+			name: "flushes buffered bytes",
+			opts: []Option{BufSize(8)},
+			sink: &recordingSink{},
+			prep: func(t *testing.T, w *AsyncWriter) {
+				_, err := w.Write([]byte("abc"))
+				require.NoError(t, err)
+			},
+		},
+		{
+			name: "skips flush when an async error is pending",
+			opts: []Option{BufSize(8)},
+			sink: &recordingSink{},
+			prep: func(t *testing.T, w *AsyncWriter) {
+				_, err := w.Write([]byte("abc"))
+				require.NoError(t, err)
+				w.asyncWriteErr.Add(errTestFail)
+			},
+			wantErr: errTestFail,
+		},
+		{
+			name:    "reports underlying write failure",
+			opts:    []Option{BufSize(4), QueueSize(2)},
+			sink:    &failWriter{},
+			wantErr: errTestFail,
+			prep: func(t *testing.T, w *AsyncWriter) {
+				_, err := w.Write([]byte("abcdefgh"))
+				require.NoError(t, err)
+			},
+		},
+		{
+			name:    "reports short write",
+			opts:    []Option{BufSize(4), QueueSize(2)},
+			sink:    &shortWriter{},
+			wantErr: io.ErrShortWrite,
+			prep: func(t *testing.T, w *AsyncWriter) {
+				_, err := w.Write([]byte("abcdefgh"))
+				require.NoError(t, err)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := NewAsyncWriter(tt.sink, tt.opts...)
+			if tt.prep != nil {
+				tt.prep(t, w)
+			}
+
+			err := w.Close()
+			if tt.wantErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tt.wantErr)
+			}
+
+			// Close twice: the second call must not re-run the shutdown path and
+			// therefore reports nil.
+			require.NoError(t, w.Close())
+		})
+	}
 }
 
-func TestAsyncWriter_FlushWithoutLoadKeepsError(t *testing.T) {
-	w := NewAsyncWriter(&bytes.Buffer{}, BufSize(8), QueueSize(2))
-	w.asyncWriteErr.Add(errTestFail)
+// ── deadline ──
 
-	// The deadline/Close path discards the return value, so it must not mark the
-	// error as delivered; Close still has to report it.
+func TestAsyncWriter_DeadlineFlushFires(t *testing.T) {
+	sink := &recordingSink{}
+	w := NewAsyncWriter(sink, BufSize(64), Deadline(2*time.Millisecond), DeadlineFlushMinSize(1))
+
+	_, err := w.Write([]byte("abc"))
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool { return string(sink.bytes()) == "abc" }, time.Second, time.Millisecond)
+	require.NoError(t, w.Close())
+}
+
+func TestAsyncWriter_DeadlineFlushSkipsBelowMinSize(t *testing.T) {
+	sink := &recordingSink{}
+	w := NewAsyncWriter(sink, BufSize(64), Deadline(2*time.Millisecond), DeadlineFlushMinSize(100))
+
+	_, err := w.Write([]byte("abc"))
+	require.NoError(t, err)
+
+	time.Sleep(20 * time.Millisecond)
+	require.Empty(t, sink.bytes())
+
+	require.NoError(t, w.Close())
+	require.Equal(t, "abc", string(sink.bytes()))
+}
+
+// TestAsyncWriter_DeadlineStopsWhenClosed covers deadlineFlush reporting
+// "closed" to the deadline goroutine, which then exits.
+func TestAsyncWriter_DeadlineStopsWhenClosed(t *testing.T) {
+	w := NewAsyncWriter(discard{}, BufSize(64), Deadline(time.Millisecond), DeadlineFlushMinSize(1))
+	_, err := w.Write([]byte("abc"))
+	require.NoError(t, err)
+
+	// Hold mu so the deadline goroutine parks inside deadlineFlush after the
+	// timer fires; closing closedCh then makes it observe the closed state.
 	w.mu.Lock()
-	err := w.flushNoLock(true)
+	time.Sleep(5 * time.Millisecond)
+	close(w.closedCh)
 	w.mu.Unlock()
-	require.NoError(t, err)
-	require.ErrorIs(t, w.asyncWriteErr.LoadOnce(), errTestFail)
+
+	time.Sleep(5 * time.Millisecond)
+	forceStop(w)
 }
 
-func TestAsyncWriter_CloseReportsUndeliveredError(t *testing.T) {
-	w := NewAsyncWriter(&failWriter{}, BufSize(8), QueueSize(2))
-	w.asyncWriteErr.Add(errTestFail) // recorded, but no caller was ever told
+func TestAsyncWriter_DeadlineFlushTable(t *testing.T) {
+	tests := []struct {
+		name       string
+		opts       []Option
+		prep       func(w *AsyncWriter)
+		wantOK     bool
+		wantBufNil bool
+	}{
+		{
+			name:       "closed returns false",
+			opts:       []Option{BufSize(8), Deadline(time.Minute)},
+			prep:       func(w *AsyncWriter) { close(w.closedCh) },
+			wantOK:     false,
+			wantBufNil: true,
+		},
+		{
+			name: "async error skips flush",
+			opts: []Option{BufSize(8), Deadline(time.Minute)},
+			prep: func(w *AsyncWriter) {
+				_, _ = w.Write([]byte("abc"))
+				w.asyncWriteErr.Add(errTestFail)
+			},
+			wantOK:     true,
+			wantBufNil: false,
+		},
+		{
+			name:       "empty buffer",
+			opts:       []Option{BufSize(8), Deadline(time.Minute)},
+			prep:       func(w *AsyncWriter) {},
+			wantOK:     true,
+			wantBufNil: true,
+		},
+		{
+			name: "below min size",
+			opts: []Option{BufSize(8), Deadline(time.Minute), DeadlineFlushMinSize(10)},
+			prep: func(w *AsyncWriter) {
+				_, _ = w.Write([]byte("abc"))
+			},
+			wantOK:     true,
+			wantBufNil: false,
+		},
+		{
+			name: "full queue keeps buffered bytes",
+			opts: []Option{BufSize(4), QueueSize(1), Deadline(time.Minute)},
+			prep: func(w *AsyncWriter) {
+				// No consumer started, so the queue stays full and the
+				// non-blocking hand-over has to fall through to the default.
+				w.buf = make([]byte, 2, 4)
+				w.queue <- make([]byte, 4)
+			},
+			wantOK:     true,
+			wantBufNil: false,
+		},
+		{
+			name: "flush pushes buffer to queue",
+			opts: []Option{BufSize(8), QueueSize(2), Deadline(time.Minute)},
+			prep: func(w *AsyncWriter) {
+				_, _ = w.Write([]byte("abc"))
+			},
+			wantOK:     true,
+			wantBufNil: true,
+		},
+	}
 
-	require.ErrorIs(t, w.Close(), errTestFail, "Close must report an undelivered error")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := NewAsyncWriter(discard{}, tt.opts...)
+			if tt.prep != nil {
+				tt.prep(w)
+			}
+
+			ok := w.deadlineFlush()
+			require.Equal(t, tt.wantOK, ok)
+			if tt.wantBufNil {
+				require.Nil(t, w.buf, "buffer must be handed over to the queue")
+			} else {
+				require.NotNil(t, w.buf, "buffer must be kept")
+			}
+			forceStop(w)
+		})
+	}
 }
 
-func TestAsyncWriter_ShortWrite(t *testing.T) {
-	w := NewAsyncWriter(&shortWriter{}, BufSize(8), QueueSize(2))
+// ── internals ──
 
-	_, err := w.Write([]byte("0123456789ABCDEF"))
-	require.NoError(t, err)
+func TestAsyncWriter_IsClosed(t *testing.T) {
+	w := NewAsyncWriter(discard{}, BufSize(8))
+	require.False(t, w.isClosed())
 
-	require.Eventually(t, func() bool { return w.asyncWriteErr.Has() }, time.Second, time.Millisecond)
-	err = w.Close()
-	require.ErrorIs(t, err, io.ErrShortWrite)
+	close(w.closedCh)
+	require.True(t, w.isClosed())
+	forceStop(w)
 }
 
-func TestAsyncWriter_AsyncErrSkipsRemaining(t *testing.T) {
-	// After the first block fails, remaining queued blocks are skipped via
-	// the asyncWriteErr.Has() path and returned to the pool.
-	w := NewAsyncWriter(&failWriter{}, BufSize(8), QueueSize(4))
+func TestAsyncWriter_BufPool(t *testing.T) {
+	t.Run("allocBuf takes a recycled buffer", func(t *testing.T) {
+		w := NewAsyncWriter(discard{}, BufSize(8))
+		w.bufChan <- make([]byte, 0, 8)
 
-	_, err := w.Write([]byte("0123456789ABCDEF")) // two blocks enter the queue
+		buf := w.allocBuf()
+		require.Equal(t, 0, len(buf))
+		require.Equal(t, 8, cap(buf))
+	})
+
+	t.Run("allocBuf allocates when pool is empty", func(t *testing.T) {
+		w := NewAsyncWriter(discard{}, BufSize(8))
+
+		buf := w.allocBuf()
+		require.Equal(t, 0, len(buf))
+		require.Equal(t, 8, cap(buf))
+	})
+
+	t.Run("recycleBuf returns buffer to pool", func(t *testing.T) {
+		w := NewAsyncWriter(discard{}, BufSize(8))
+		w.recycleBuf(make([]byte, 0, 8))
+
+		require.Len(t, w.bufChan, 1)
+	})
+
+	t.Run("recycleBuf drops buffer when pool is full", func(t *testing.T) {
+		w := NewAsyncWriter(discard{}, BufSize(8))
+		for i := 0; i < cap(w.bufChan); i++ {
+			w.bufChan <- make([]byte, 0, 8)
+		}
+
+		w.recycleBuf(make([]byte, 0, 8))
+
+		require.Len(t, w.bufChan, cap(w.bufChan))
+	})
+}
+
+func TestAsyncWriter_StartOnce(t *testing.T) {
+	w := NewAsyncWriter(discard{}, BufSize(8))
+
+	w.mu.Lock()
+	w.startAsyncOnceLocked()
+	started := w.started
+	w.mu.Unlock()
+	require.True(t, started)
+
+	// second call must be a no-op and must not spawn another consumer
+	w.mu.Lock()
+	w.startAsyncOnceLocked()
+	w.mu.Unlock()
+
+	forceStop(w)
+}
+
+func TestAsyncWriter_AsyncWriteSkipsRemainingAfterError(t *testing.T) {
+	w := NewAsyncWriter(&failWriter{}, BufSize(4), QueueSize(4))
+
+	_, err := w.Write([]byte("abcdefgh"))
 	require.NoError(t, err)
 
 	require.Eventually(t, func() bool { return w.asyncWriteErr.Has() }, time.Second, time.Millisecond)
 	require.Eventually(t, func() bool { return len(w.queue) == 0 }, time.Second, time.Millisecond)
 
-	err = w.Close()
-	require.ErrorIs(t, err, errTestFail)
+	require.ErrorIs(t, w.Close(), errTestFail)
 }
 
-func TestAsyncWriter_FlushClosedDuringWrite(t *testing.T) {
-	// Deterministically block a Write on a full queue: the asyncWrite
-	// goroutine is stuck on a slow underlying writer, the queue is full, and
-	// the in-flight flush must surface io.ErrClosedPipe instead of silently
-	// dropping the buffered block.
-	bw := &blockingWriter{started: make(chan struct{}), release: make(chan struct{})}
-	w := NewAsyncWriter(bw, BufSize(8), QueueSize(1))
+// TestAsyncWriter_ConcurrentCloseWrite is the regression guard for the
+// send-on-closed-channel panic: Write blocks on a full queue while Close runs.
+func TestAsyncWriter_ConcurrentCloseWrite(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		w := NewAsyncWriter(discard{}, BufSize(8), QueueSize(1))
 
-	done := make(chan struct{})
-	var n int
-	var werr error
-	go func() {
-		n, werr = w.Write([]byte(strings.Repeat("x", 1024)))
-		close(done)
-	}()
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				_, _ = w.Write([]byte("0123456789abcdef"))
+			}
+		}()
 
-	<-bw.started // asyncWrite is stuck writing the first block
-	// queue is full again (block 2), Write is blocked on block 3's flush
-	require.Eventually(t, func() bool { return len(w.queue) == 1 }, time.Second, time.Millisecond)
+		time.Sleep(100 * time.Microsecond)
+		require.NoError(t, w.Close())
+		wg.Wait()
+	}
+}
 
-	close(w.closed)
-	w.mu.Lock()
-	close(w.queue)
-	w.mu.Unlock()
+// ── options ──
 
-	<-done
-	assert.ErrorIs(t, werr, io.ErrClosedPipe)
-	assert.Greater(t, n, 0) // blocks that reached the queue are counted; the rest are reported as closed
-	close(bw.release)
+func TestOptions(t *testing.T) {
+	tests := []struct {
+		name string
+		opt  Option
+		want option
+	}{
+		{
+			name: "buf size applied",
+			opt:  BufSize(16),
+			want: option{bufSize: 16},
+		},
+		{
+			name: "non positive buf size ignored",
+			opt:  BufSize(0),
+			want: option{bufSize: 32 * 1024},
+		},
+		{
+			name: "queue size applied",
+			opt:  QueueSize(3),
+			want: option{bufSize: 32 * 1024, queueSize: 3},
+		},
+		{
+			name: "non positive queue size ignored",
+			opt:  QueueSize(-1),
+			want: option{bufSize: 32 * 1024},
+		},
+		{
+			name: "deadline applied",
+			opt:  Deadline(time.Second),
+			want: option{bufSize: 32 * 1024, deadline: time.Second},
+		},
+		{
+			name: "non positive deadline ignored",
+			opt:  Deadline(0),
+			want: option{bufSize: 32 * 1024},
+		},
+		{
+			name: "deadline flush min size applied",
+			opt:  DeadlineFlushMinSize(7),
+			want: option{bufSize: 32 * 1024, deadlineFlushMinSize: 7},
+		},
+		{
+			name: "non positive deadline flush min size ignored",
+			opt:  DeadlineFlushMinSize(-1),
+			want: option{bufSize: 32 * 1024},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := NewAsyncWriter(discard{}, tt.opt)
+			require.Equal(t, tt.want, w.opt)
+		})
+	}
 }

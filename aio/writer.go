@@ -3,7 +3,6 @@ package aio
 import (
 	"io"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/donkeywon/golib/errs"
@@ -13,87 +12,141 @@ type AsyncWriter struct {
 	opt option
 	w   io.Writer
 
-	buf            []byte
-	offset         int
-	bufChan        chan []byte
 	queue          chan []byte
-	closeOnce      sync.Once
-	closed         chan struct{}
+	bufChan        chan []byte
+	closedCh       chan struct{}
 	asyncWriteDone chan struct{}
 	asyncWriteErr  errs.LoadOnceError
-	initOnce       sync.Once
-	initialized    atomic.Bool
 
+	mu            sync.Mutex
+	buf           []byte
+	started       bool
 	deadlineTimer *time.Timer
-	mu            sync.Mutex // for deadlineFlush and Write+Flush and Close
+
+	closeOnce sync.Once
 }
 
 func NewAsyncWriter(w io.Writer, opts ...Option) *AsyncWriter {
 	aw := &AsyncWriter{
 		w:              w,
 		opt:            newOption(),
-		closed:         make(chan struct{}),
+		closedCh:       make(chan struct{}),
 		asyncWriteDone: make(chan struct{}),
 	}
 	for _, o := range opts {
 		o(&aw.opt)
 	}
 	aw.queue = make(chan []byte, aw.opt.queueSize)
+	aw.bufChan = make(chan []byte, aw.opt.queueSize+2)
 	return aw
 }
 
 func (w *AsyncWriter) Write(p []byte) (n int, err error) {
-	err = w.asyncWriteErr.Load()
-	if err != nil {
-		return
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if err = w.asyncWriteErr.Load(); err != nil {
+		return 0, err
+	}
+	if w.isClosed() {
+		return 0, io.ErrClosedPipe
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+
+	w.startAsyncOnceLocked()
+
+	for len(p) > 0 {
+		if w.buf == nil {
+			w.buf = w.allocBuf()
+		}
+
+		prevLen := len(w.buf)
+		nc := copy(w.buf[prevLen:cap(w.buf)], p)
+		w.buf = w.buf[:prevLen+nc]
+		p = p[nc:]
+
+		if len(w.buf) < cap(w.buf) {
+			n += nc
+			break
+		}
+
+		select {
+		case w.queue <- w.buf:
+			w.buf = nil
+			w.resetDeadlineLocked()
+			n += nc
+		case <-w.closedCh:
+			w.buf = w.buf[:prevLen]
+			return n, io.ErrClosedPipe
+		}
+
+		if len(p) > 0 {
+			if err = w.asyncWriteErr.Load(); err != nil {
+				return n, err
+			}
+			if w.isClosed() {
+				return n, io.ErrClosedPipe
+			}
+		}
+	}
+	return n, nil
+}
+
+func (w *AsyncWriter) Flush() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if err := w.asyncWriteErr.Load(); err != nil {
+		return err
+	}
+	if w.isClosed() {
+		return io.ErrClosedPipe
+	}
+	if len(w.buf) == 0 {
+		return nil
 	}
 
 	select {
-	case <-w.closed:
-		return 0, io.ErrClosedPipe
+	case w.queue <- w.buf:
+		w.buf = nil
+		w.resetDeadlineLocked()
+		return nil
+	case <-w.closedCh:
+		return io.ErrClosedPipe
+	}
+}
+
+func (w *AsyncWriter) isClosed() bool {
+	select {
+	case <-w.closedCh:
+		return true
 	default:
+		return false
 	}
-
-	w.init()
-
-	var nn int
-	for len(p) > 0 {
-		w.mu.Lock()
-
-		w.prepareBuf()
-		nn = copy(w.buf[w.offset:], p)
-		w.offset += nn
-		p = p[nn:]
-		n += nn
-
-		if w.offset < len(w.buf) {
-			w.mu.Unlock()
-			continue
-		}
-
-		err = w.flushNoLock(false)
-		w.mu.Unlock()
-		if err != nil {
-			return
-		}
-	}
-	return
 }
 
 func (w *AsyncWriter) Close() error {
 	var err error
 	w.closeOnce.Do(func() {
+		close(w.closedCh)
+
 		w.mu.Lock()
-		w.flushNoLock(true)
+		if w.deadlineTimer != nil {
+			w.deadlineTimer.Stop()
+		}
+		buf := w.buf
+		w.buf = nil
+		started := w.started
 		w.mu.Unlock()
 
-		close(w.closed)
-
-		w.mu.Lock()
+		if started && len(buf) > 0 && !w.asyncWriteErr.Has() {
+			w.queue <- buf
+		}
 		close(w.queue)
-		w.mu.Unlock()
 
-		if w.initialized.Load() {
+		if started {
 			<-w.asyncWriteDone
 		}
 
@@ -102,88 +155,29 @@ func (w *AsyncWriter) Close() error {
 	return err
 }
 
-func (w *AsyncWriter) Flush() error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.flushNoLock(false)
-}
-
-func (w *AsyncWriter) flushNoLock(noLoadAsyncWriteErr bool) error {
-	if noLoadAsyncWriteErr {
-		// do not load err
-		if w.asyncWriteErr.Has() {
-			return nil
-		}
-	} else {
-		err := w.asyncWriteErr.Load()
-		if err != nil {
-			return err
-		}
-	}
-
-	select {
-	case <-w.closed:
-		return io.ErrClosedPipe
-	default:
-	}
-
-	if w.buf == nil || w.offset == 0 {
-		return nil
-	}
-
-	w.buf = w.buf[:w.offset]
-	select {
-	case w.queue <- w.buf:
-		w.resetDeadline()
-	case <-w.closed:
-		return io.ErrClosedPipe
-	}
-	w.buf = nil
-	return nil
-}
-
-func (w *AsyncWriter) prepareBuf() {
-	if w.buf != nil && w.offset < len(w.buf) {
-		// not full
+func (w *AsyncWriter) startAsyncOnceLocked() {
+	if w.started {
 		return
 	}
-	select {
-	case w.buf = <-w.bufChan:
-	default:
-		w.buf = make([]byte, w.opt.bufSize)
+	w.started = true
+	go w.asyncWrite()
+	if w.opt.deadline > 0 {
+		w.deadlineTimer = time.NewTimer(w.opt.deadline)
+		go w.deadline()
 	}
-	w.buf = w.buf[:cap(w.buf)]
-	w.offset = 0
-}
-
-func (w *AsyncWriter) init() {
-	w.initOnce.Do(func() {
-		w.bufChan = make(chan []byte, w.opt.queueSize+2)
-		go w.asyncWrite()
-		if w.opt.deadline > 0 {
-			w.deadlineTimer = time.NewTimer(w.opt.deadline)
-			go w.deadline()
-		}
-		w.initialized.Store(true)
-	})
 }
 
 func (w *AsyncWriter) asyncWrite() {
 	defer close(w.asyncWriteDone)
 
-	for {
-		buf, ok := <-w.queue
-		if !ok {
-			return
-		}
-
+	for buf := range w.queue {
 		if w.asyncWriteErr.Has() {
-			w.bufChan <- buf // len(bufChan)=len(queue)+2, no block
+			w.recycleBuf(buf)
 			continue
 		}
 
 		nw, err := w.w.Write(buf)
-		w.bufChan <- buf // len(bufChan)=len(queue)+2, no block
+		w.recycleBuf(buf)
 		if err != nil {
 			w.asyncWriteErr.Add(err)
 		} else if nw < len(buf) {
@@ -192,32 +186,59 @@ func (w *AsyncWriter) asyncWrite() {
 	}
 }
 
-func (w *AsyncWriter) resetDeadline() {
+func (w *AsyncWriter) allocBuf() []byte {
+	select {
+	case buf := <-w.bufChan:
+		return buf[:0]
+	default:
+		return make([]byte, 0, w.opt.bufSize)
+	}
+}
+
+func (w *AsyncWriter) recycleBuf(buf []byte) {
+	select {
+	case w.bufChan <- buf[:0]:
+	default:
+	}
+}
+
+func (w *AsyncWriter) resetDeadlineLocked() {
 	if w.deadlineTimer != nil {
 		w.deadlineTimer.Reset(w.opt.deadline)
 	}
 }
 
 func (w *AsyncWriter) deadline() {
+	defer w.deadlineTimer.Stop()
+
 	for {
 		select {
-		case <-w.closed:
-			w.deadlineTimer.Stop()
+		case <-w.closedCh:
 			return
 		case <-w.deadlineTimer.C:
-			w.deadlineFlush()
-			w.resetDeadline()
+			if !w.deadlineFlush() {
+				return
+			}
 		}
 	}
 }
 
-func (w *AsyncWriter) deadlineFlush() {
+func (w *AsyncWriter) deadlineFlush() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if w.opt.deadlineFlushMinSize > 0 && w.offset < w.opt.deadlineFlushMinSize {
-		return
+	if w.isClosed() {
+		return false
 	}
+	defer w.resetDeadlineLocked()
 
-	w.flushNoLock(true)
+	if w.asyncWriteErr.Has() || len(w.buf) == 0 || len(w.buf) < w.opt.deadlineFlushMinSize {
+		return true
+	}
+	select {
+	case w.queue <- w.buf:
+		w.buf = nil
+	default:
+	}
+	return true
 }
