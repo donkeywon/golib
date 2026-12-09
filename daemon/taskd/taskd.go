@@ -66,7 +66,6 @@ type taskInfo struct {
 	state  TaskState
 	ctx    context.Context
 	cancel context.CancelFunc
-	done   chan struct{}
 }
 
 func (ti *taskInfo) changeState(from, to TaskState) (TaskState, bool) {
@@ -181,15 +180,15 @@ func (td *taskd) StopTask(ctx context.Context, taskID string) error {
 
 	_, success := ti.changeState(TaskStateUnknown, TaskStateStopping)
 	if success {
-		// stop task before submit, just delete
-		td.removeTaskInfo(taskID)
+		td.removeTaskInfo(taskID, ti)
+		ti.cancel()
 		return nil
 	}
 
 	_, success = ti.changeState(TaskStatePending, TaskStateStopping)
 	if success {
-		// stop task before run, just delete
-		td.removeTaskInfo(taskID)
+		td.removeTaskInfo(taskID, ti)
+		ti.cancel()
 		return nil
 	}
 
@@ -261,17 +260,11 @@ func (td *taskd) OnTaskDone(hooks ...Hook) {
 
 func (td *taskd) submit(ti *taskInfo, wait bool) error {
 	f := func() (err error) {
-		defer close(ti.done)
 		defer ti.cancel()
-		defer td.removeTaskInfo(ti.task.Cfg().ID)
+		defer td.removeTaskInfo(ti.task.Cfg().ID, ti)
 		defer func() {
 			if p := recover(); p != nil {
-				pe := errs.PanicToErrWithMsg(p, "panic on running task")
-				if err != nil {
-					err = errors.Join(err, pe)
-				} else {
-					err = pe
-				}
+				err = errs.PanicToErrWithMsg(p, "panic on running task")
 			}
 			td.hookTask(context.WithoutCancel(td.ctx), ti.task, err, td.doneHooks, "done", &HookExtraData{Wait: wait})
 		}()
@@ -296,14 +289,14 @@ func (td *taskd) submit(ti *taskInfo, wait bool) error {
 	case <-pt.Done():
 		err := pt.Wait()
 		if err != nil {
-			td.removeTaskInfo(ti.task.Cfg().ID)
+			td.removeTaskInfo(ti.task.Cfg().ID, ti)
 			if errors.Is(err, pond.ErrPoolStopped) {
 				return ErrStopping
 			}
 			return errs.Wrapf(err, "run task failed: %s", ti.task.Cfg().ID)
 		}
 	case <-td.ctx.Done():
-		td.removeTaskInfo(ti.task.Cfg().ID)
+		td.removeTaskInfo(ti.task.Cfg().ID, ti)
 		return ErrStopping
 	default:
 	}
@@ -342,26 +335,39 @@ func (td *taskd) createAndSubmit(ctx context.Context, taskCfg task.Cfg, wait boo
 	}
 	td.hookTask(ctx, t, nil, td.createHooks, "create", hookExtra)
 
-	var (
-		ti     *taskInfo
-		exists bool
-	)
-	if ti, exists = td.addTaskInfo(taskCfg.ID, t); exists {
-		return nil, ErrTaskAlreadyExists
+	select {
+	case <-td.ctx.Done():
+		return nil, ErrStopping
+	default:
 	}
 
-	ti.done = make(chan struct{})
+	ti := &taskInfo{task: t}
 	if wait {
-		ti.ctx, ti.cancel = context.WithCancel(ctx)
+		ti.ctx, ti.cancel = mergedCtx(ctx, td.ctx)
 	} else {
 		ti.ctx, ti.cancel = context.WithCancel(td.ctx)
+	}
+	if _, loaded := td.taskInfoMap.LoadOrStore(taskCfg.ID, ti); loaded {
+		ti.cancel()
+		return nil, ErrTaskAlreadyExists
 	}
 
 	err = td.submit(ti, wait)
 	if err != nil {
+		ti.cancel()
+		td.removeTaskInfo(taskCfg.ID, ti)
 		return nil, errs.Wrap(err, "submit failed")
 	}
 	return t, nil
+}
+
+func mergedCtx(ctx, shutdown context.Context) (context.Context, context.CancelFunc) {
+	cctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(shutdown, cancel)
+	return cctx, func() {
+		stop()
+		cancel()
+	}
 }
 
 func (td *taskd) createTask(cfg task.Cfg) (t *task.Task, err error) {
@@ -373,13 +379,8 @@ func (td *taskd) createTask(cfg task.Cfg) (t *task.Task, err error) {
 	return plugin.CreateWithCfg[*task.Task](task.PluginTypeTask, cfg), nil
 }
 
-func (td *taskd) addTaskInfo(taskID string, t *task.Task) (*taskInfo, bool) {
-	tia, loaded := td.taskInfoMap.LoadOrStore(taskID, &taskInfo{task: t})
-	return tia.(*taskInfo), loaded
-}
-
-func (td *taskd) removeTaskInfo(taskID string) {
-	td.taskInfoMap.Delete(taskID)
+func (td *taskd) removeTaskInfo(taskID string, ti *taskInfo) {
+	td.taskInfoMap.CompareAndDelete(taskID, ti)
 }
 
 func (td *taskd) getTaskInfo(taskID string) *taskInfo {
