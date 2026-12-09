@@ -12,6 +12,7 @@ const (
 	DefaultLeaderLeaseTimeout  = 500 * time.Millisecond
 	DefaultTransportTimeout    = 10 * time.Second
 	DefaultApplyTimeout        = 10 * time.Second
+	DefaultApplyLogCacheSize   = 512
 	DefaultSnapshotRetainCount = 10
 	DefaultMaxConn             = 3
 
@@ -45,6 +46,7 @@ type Cfg struct {
 	TransportTimeout    time.Duration `env:"TRANSPORT_TIMEOUT"     long:"transport-timeout"     yaml:"transportTimeout"    description:"transport timeout"`
 	SnapshotRetainCount int           `env:"SNAPSHOT_RETAIN_COUNT" long:"snapshot-retain-count" yaml:"snapshotRetainCount" description:"snapshot retain count"`
 	MaxConn             int           `env:"MAX_CONN"              long:"max-conn"              yaml:"maxConn"             description:"max connections"`
+	ApplyLogCacheSize   int           `env:"APPLY_LOG_CACHE_SIZE"  long:"apply-log-cache-size"  yaml:"applyLogCacheSize"   description:"apply log cache"`
 
 	LogFilepath    string `env:"LOG_FILEPATH"      long:"log-filepath"      yaml:"logFilepath"    description:"raft log file path"`
 	LogMaxFileSize int    `env:"LOG_MAX_FILE_SIZE" long:"log-max-file-size" yaml:"logMaxFileSize" description:"maximum size in megabytes of the log file before it gets rotated"`
@@ -68,6 +70,7 @@ func NewCfg() Cfg {
 		TransportTimeout:         DefaultTransportTimeout,
 		SnapshotRetainCount:      DefaultSnapshotRetainCount,
 		SnapshotThreshold:        DefaultSnapshotThreshold,
+		ApplyLogCacheSize:        DefaultApplyLogCacheSize,
 		MaxConn:                  DefaultMaxConn,
 		LogFilepath:              DefaultLogFilepath,
 		LogMaxFileSize:           DefaultLogMaxFileSize,

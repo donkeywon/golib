@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/DeRuina/timberjack"
@@ -144,22 +145,26 @@ func (r *Raftd) waitLeader(ctx context.Context) error {
 func (r *Raftd) Run(ctx context.Context) error {
 	r.ob = raft.NewObserver(r.obCh, false, nil)
 	r.r.RegisterObserver(r.ob)
-	go r.observe(ctx)
+
+	wg := sync.WaitGroup{}
+	wg.Go(func() {
+		r.observe(ctx)
+	})
 
 	<-ctx.Done()
 
-	r.r.DeregisterObserver(r.ob)
 	allErr := []error{ctx.Err()}
 	if err := r.r.Shutdown().Error(); err != nil {
 		allErr = append(allErr, errs.Wrap(err, "shutdown raft failed"))
 	}
+	wg.Wait()
+
 	for _, c := range r.closers {
 		if err := c.Close(); err != nil {
 			allErr = append(allErr, err)
 		}
 	}
-
-	return ctx.Err()
+	return errors.Join(allErr...)
 }
 
 func (r *Raftd) SetCfg(cfg Cfg) {
@@ -171,6 +176,9 @@ func (r *Raftd) SetFSM(fsm raft.FSM) {
 }
 
 func (r *Raftd) HasLeader() bool {
+	if r.r == nil {
+		return false
+	}
 	_, leaderID := r.Raft().LeaderWithID()
 	return string(leaderID) != ""
 }
@@ -315,6 +323,9 @@ func (r *Raftd) TransferLeadershipTo(node Node) error {
 }
 
 func (r *Raftd) ApplyLog(p []byte) (any, error) {
+	if r.r == nil {
+		return nil, ErrNotReady
+	}
 	var err error
 	f := r.r.Apply(p, r.cfg.ApplyTimeout)
 	err = f.Error()
@@ -336,6 +347,10 @@ func (r *Raftd) ApplyLog(p []byte) (any, error) {
 }
 
 func (r *Raftd) Snapshot() error {
+	if r.r == nil {
+		return ErrNotReady
+	}
+
 	f := r.r.Snapshot()
 	err := f.Error()
 	if err != nil {
@@ -367,7 +382,7 @@ func (r *Raftd) observe(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case o := <-r.obCh:
-			r.l.Info().Any("observation", o.Data).Msg("raft event observed")
+			r.l.Debug().Any("observation", o.Data).Msg("raft event observed")
 
 			switch ob := o.Data.(type) {
 			case raft.LeaderObservation:
@@ -481,18 +496,18 @@ func newRaft(cfg *Cfg, fsm raft.FSM, logger io.Writer) (r *raft.Raft, closers []
 	rcfg.LogLevel = cfg.LogLevel
 
 	var (
-		ls     *raftboltdb.BoltStore
-		stable *raftboltdb.BoltStore
+		ls     raft.LogStore
+		stable raft.StableStore
 		ss     *raft.FileSnapshotStore
-		ts     *raft.NetworkTransport
+		ts     raft.Transport
 	)
 	defer func() {
 		if err == nil || r != nil {
 			return
 		}
-		ts.Close()
-		ls.Close()
-		stable.Close()
+		for _, c := range closers {
+			c.Close()
+		}
 	}()
 
 	resolvedAdvertiseAddr, err := net.ResolveTCPAddr("tcp", cfg.AdvertiseAddr)
@@ -506,20 +521,29 @@ func newRaft(cfg *Cfg, fsm raft.FSM, logger io.Writer) (r *raft.Raft, closers []
 		err = errs.Wrap(err, "failed to create tcp transport")
 		return
 	}
+	closers = append(closers, ts.(io.Closer))
 
 	ls, err = raftboltdb.NewBoltStore(filepath.Join(cfg.DataDir, "log.db"))
 	if err != nil {
 		err = errs.Wrap(err, "failed to create raft boltdb log store")
 		return
 	}
-	closers = append(closers, ls)
+	closers = append(closers, ls.(io.Closer))
+
+	if cfg.ApplyLogCacheSize > 0 {
+		ls, err = raft.NewLogCache(cfg.ApplyLogCacheSize, ls)
+		if err != nil {
+			err = errs.Wrap(err, "failed to create raft log cache")
+			return
+		}
+	}
 
 	stable, err = raftboltdb.NewBoltStore(filepath.Join(cfg.DataDir, "stable.db"))
 	if err != nil {
 		err = errs.Wrap(err, "failed to create raft boltdb stable store")
 		return
 	}
-	closers = append(closers, stable)
+	closers = append(closers, stable.(io.Closer))
 
 	ss, err = raft.NewFileSnapshotStore(filepath.Join(cfg.DataDir, "snapshot"), cfg.SnapshotRetainCount, logger)
 	if err != nil {
