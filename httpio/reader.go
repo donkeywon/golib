@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,6 +23,7 @@ import (
 var (
 	ErrRangeUnsupported = errors.New("range unsupported")
 	ErrObjectChanged    = errors.New("object changed during read")
+	ErrUnexpectedRange  = errors.New("unexpected content range")
 )
 
 const (
@@ -39,9 +42,10 @@ type Reader struct {
 	initOnce  func() error
 	closeOnce func() error
 
-	offset       int64
-	end          int64
-	supportRange bool
+	offset        int64
+	endAtomic     *atomic.Int64
+	contentLength int64
+	supportRange  bool
 
 	mu         sync.Mutex
 	respBody   io.ReadCloser
@@ -58,8 +62,9 @@ func NewReader(ctx context.Context, url string, opts ...Option) *Reader {
 	}
 
 	r := &Reader{
-		url: url,
-		opt: newOption(),
+		url:       url,
+		opt:       newOption(),
+		endAtomic: &atomic.Int64{},
 	}
 	r.initOnce = sync.OnceValue(r.retryHead)
 	r.closeOnce = sync.OnceValue(func() error {
@@ -84,8 +89,9 @@ func NewReader(ctx context.Context, url string, opts ...Option) *Reader {
 	r.ctx, r.cancel = context.WithCancel(ctx)
 
 	r.offset = r.opt.offset
+	r.endAtomic.Store(-1)
 	if r.opt.limit > 0 {
-		r.end = r.opt.offset + r.opt.limit
+		r.endAtomic.Store(r.opt.offset + r.opt.limit)
 	}
 
 	if r.opt.client != nil {
@@ -166,7 +172,7 @@ func (r *Reader) readNoRange(p []byte) (n int, err error) {
 
 	var remain int64
 	if r.opt.limit > 0 {
-		if remain = r.end - r.Offset(); remain <= 0 {
+		if remain = r.endAtomic.Load() - r.Offset(); remain <= 0 {
 			return 0, io.EOF
 		}
 		p = p[:min(int64(len(p)), remain)]
@@ -204,13 +210,14 @@ func (r *Reader) ReadAt(p []byte, offset int64) (int, error) {
 		return 0, ErrRangeUnsupported
 	}
 
-	if offset >= r.end {
+	if offset >= r.endAtomic.Load() {
 		return 0, io.EOF
 	}
 
 	var nr int
 	err = retry.Do(
 		func() error {
+			nr = 0
 			return r.getPart(offset, int64(len(p)), httpc.ToBytes(&nr, p))
 		},
 		retry.Attempts(uint(r.opt.retry)),
@@ -235,12 +242,7 @@ func (r *Reader) WriteTo(w io.Writer) (int64, error) {
 	default:
 	}
 
-	var (
-		nw  int64
-		err error
-	)
-
-	err = r.initOnce()
+	err := r.initOnce()
 	if err != nil {
 		return 0, err
 	}
@@ -253,18 +255,21 @@ func (r *Reader) WriteTo(w io.Writer) (int64, error) {
 		return 0, ErrRangeUnsupported
 	}
 
-	err = r.get(httpc.RespOptionFunc(func(resp *http.Response) error {
-		var cerr error
-		if r.opt.limit > 0 {
-			nw, cerr = io.CopyN(w, resp.Body, r.opt.limit)
-			if cerr == io.EOF {
-				cerr = nil
-			}
-		} else {
-			nw, cerr = io.Copy(w, resp.Body)
+	respBody, err := r.retryGetNoRange()
+	if err != nil {
+		return 0, err
+	}
+	defer respBody.Close()
+
+	var nw int64
+	if r.opt.limit > 0 {
+		nw, err = io.CopyN(w, respBody, r.opt.limit)
+		if err == io.EOF {
+			err = nil
 		}
-		return cerr
-	}))
+	} else {
+		nw, err = io.Copy(w, respBody)
+	}
 	atomic.AddInt64(&r.offset, nw)
 	return nw, err
 }
@@ -279,17 +284,15 @@ func retryable(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, ErrObjectChanged) {
+	if errors.Is(err, ErrObjectChanged) || errors.Is(err, ErrUnexpectedRange) {
 		return false
 	}
-
 	if statusErr, ok := errors.AsType[httpc.StatusCodeError](err); ok {
 		code := int(statusErr)
 		return code >= http.StatusInternalServerError ||
 			code == http.StatusRequestTimeout ||
 			code == http.StatusTooManyRequests
 	}
-
 	return true
 }
 
@@ -302,23 +305,29 @@ func (r *Reader) head() error {
 		headerAcceptRange string
 		contentLength     int64
 	)
-	err := httpc.DoWithClient(r.ctx, http.MethodHead, r.url, r.c,
-		append(r.opt.httpOptions,
-			httpc.CheckStatusCode(nil, nil, http.StatusOK),
-			httpc.GetHeader(httpu.HeaderETag, &r.etag),
-			httpc.GetHeader(httpu.HeaderAcceptRanges, &headerAcceptRange),
-			httpc.GetContentLength(&contentLength))...)
+	allOpts := make([]httpc.Option, 0, len(r.opt.httpOptions)+4)
+	allOpts = append(allOpts, r.opt.httpOptions...)
+	allOpts = append(allOpts,
+		httpc.CheckStatusCode(nil, nil, http.StatusOK),
+		httpc.GetHeader(httpu.HeaderETag, &r.etag),
+		httpc.GetHeader(httpu.HeaderAcceptRanges, &headerAcceptRange),
+		httpc.GetContentLength(&contentLength),
+	)
+	err := httpc.DoWithClient(r.ctx, http.MethodHead, r.url, r.c, allOpts...)
 	if err != nil {
 		return errs.Wrap(err, "head failed")
 	}
 
-	if headerAcceptRange == "bytes" && contentLength >= 0 {
-		if r.opt.limit <= 0 {
-			r.end = contentLength
+	r.contentLength = contentLength
+	if contentLength >= 0 {
+		end := r.endAtomic.Load()
+		if end < 0 || end > contentLength {
+			r.endAtomic.Store(contentLength)
 		}
-		r.supportRange = true
+		if headerAcceptRange == "bytes" {
+			r.supportRange = true
+		}
 	}
-
 	return nil
 }
 
@@ -407,16 +416,53 @@ func (r *Reader) getRemain() (io.ReadCloser, error) {
 }
 
 func (r *Reader) getPart(offset int64, n int64, opts ...httpc.Option) error {
-	end := min(offset+n-1, r.end-1)
+	end := min(offset+n-1, r.endAtomic.Load()-1)
 	ranges := fmt.Sprintf("bytes=%d-%d", offset, end)
 
-	allOpts := make([]httpc.Option, 0, len(r.opt.httpOptions)+len(opts)+3)
-	allOpts = append(allOpts, httpc.WithHeaders("Range", ranges), httpc.CheckStatusCode(nil, nil, http.StatusOK, http.StatusPartialContent))
-	allOpts = append(allOpts, opts...)
-	allOpts = append(allOpts, r.opt.httpOptions...)
+	codes := []int{http.StatusPartialContent}
+	if offset == 0 && end == r.contentLength-1 {
+		codes = append(codes, http.StatusOK)
+	}
+
+	allOpts := make([]httpc.Option, 0, len(r.opt.httpOptions)+len(opts)+4)
+	allOpts = append(allOpts, httpc.WithHeaders("Range", ranges))
+	allOpts = append(allOpts, httpc.CheckStatusCode(nil, nil, codes...))
+	allOpts = append(allOpts, httpc.RespOptionFunc(checkRangeStart(offset)))
 	allOpts = append(allOpts, httpc.RespOptionFunc(r.checkETag))
+	allOpts = append(allOpts, r.opt.httpOptions...)
+	allOpts = append(allOpts, opts...)
 
 	return httpc.DoWithClient(r.ctx, http.MethodGet, r.url, r.c, allOpts...)
+}
+
+func checkRangeStart(offset int64) func(*http.Response) error {
+	return func(resp *http.Response) error {
+		if resp.StatusCode != http.StatusPartialContent {
+			return nil
+		}
+		cr := resp.Header.Get("Content-Range")
+		start, ok := parseContentRangeStart(cr)
+		if ok && start != offset {
+			return errs.Wrapf(ErrUnexpectedRange, "content range %q, want start %d", cr, offset)
+		}
+		return nil
+	}
+}
+
+func parseContentRangeStart(cr string) (int64, bool) {
+	rest, ok := strings.CutPrefix(cr, "bytes ")
+	if !ok {
+		return 0, false
+	}
+	dash := strings.IndexByte(rest, '-')
+	if dash <= 0 {
+		return 0, false
+	}
+	start, err := strconv.ParseInt(rest[:dash], 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return start, true
 }
 
 func (r *Reader) checkETag(resp *http.Response) error {
@@ -437,10 +483,11 @@ func (r *Reader) retryGetNoRange() (io.ReadCloser, error) {
 			return r.get(httpc.DetachBody(&respBody))
 		},
 		retry.Attempts(uint(r.opt.retry)),
+		retry.LastErrorOnly(true),
 		retry.Context(r.ctx),
 		retry.RetryIf(retryable),
 		retry.OnRetry(func(attempt uint, err error) {
-			if err != nil && respBody != nil {
+			if respBody != nil {
 				respBody.Close()
 				respBody = nil
 			}
@@ -458,8 +505,8 @@ func (r *Reader) retryGetNoRange() (io.ReadCloser, error) {
 func (r *Reader) get(opts ...httpc.Option) error {
 	allOpts := make([]httpc.Option, 0, len(r.opt.httpOptions)+len(opts)+1)
 	allOpts = append(allOpts, httpc.CheckStatusCode(nil, nil, http.StatusOK))
-	allOpts = append(allOpts, opts...)
 	allOpts = append(allOpts, r.opt.httpOptions...)
+	allOpts = append(allOpts, opts...)
 	return httpc.DoWithClient(r.ctx, http.MethodGet, r.url, r.c, allOpts...)
 }
 
@@ -470,15 +517,17 @@ func (r *Reader) Offset() int64 {
 
 // Len returns content length need read, -1 means unknown.
 func (r *Reader) Len() int64 {
-	if r.end <= 0 {
+	end := r.endAtomic.Load()
+	if end < 0 {
 		return -1
 	}
-	return r.end - r.Offset()
+	return max(end-r.Offset(), 0)
 }
 
 func (r *Reader) Size() int64 {
-	if r.end <= 0 {
+	end := r.endAtomic.Load()
+	if end < 0 {
 		return -1
 	}
-	return r.end - r.opt.offset
+	return max(end-r.opt.offset, 0)
 }
