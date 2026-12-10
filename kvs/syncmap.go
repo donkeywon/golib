@@ -23,7 +23,7 @@ func (s *SyncMap[K, V]) Load(k K) (V, bool) {
 
 func (s *SyncMap[K, V]) LoadOrStore(k K, v V) (V, bool) {
 	actual, loaded := s.m.LoadOrStore(k, v)
-	return actual.(V), loaded
+	return cast[V](actual), loaded
 }
 
 func (s *SyncMap[K, V]) LoadAndDelete(k K) (V, bool) {
@@ -32,7 +32,7 @@ func (s *SyncMap[K, V]) LoadAndDelete(k K) (V, bool) {
 		var zero V
 		return zero, false
 	}
-	return val.(V), loaded
+	return cast[V](val), loaded
 }
 
 func (s *SyncMap[K, V]) Delete(k K) {

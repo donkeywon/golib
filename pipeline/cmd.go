@@ -11,24 +11,32 @@ import (
 	"github.com/rs/zerolog"
 )
 
+const defaultStderrLimit = 8 * 1024
+
 type cmdWorker struct {
 	BaseWorker
 
 	name string
 	args []string
 
-	opts []cmds.Option
+	opts            []cmds.Option
+	dumpStderrLimit int
 }
 
 func NewCmdWorker(name string, args ...string) Worker {
 	return &cmdWorker{
-		name: name,
-		args: args,
+		name:            name,
+		args:            args,
+		dumpStderrLimit: defaultStderrLimit,
 	}
 }
 
 func (c *cmdWorker) WithOptions(opts ...cmds.Option) {
 	c.opts = append(c.opts, opts...)
+}
+
+func (c *cmdWorker) DumpStderrLimit(n int) {
+	c.dumpStderrLimit = max(n, defaultStderrLimit)
 }
 
 func (c *cmdWorker) Run(ctx context.Context) (err error) {
@@ -50,7 +58,7 @@ func (c *cmdWorker) Run(ctx context.Context) (err error) {
 		cmd.Stdout = c.Writer()
 	}
 	cmds.WithOptions(cmd, c.opts...)
-	stderrBuf := iou.NewKeepLastWriter(1024 * 1024)
+	stderrBuf := iou.NewKeepLastWriter(c.dumpStderrLimit)
 	cmds.WithOptions(cmd, cmds.DumpStderr(stderrBuf))
 
 	err = cmd.Run()

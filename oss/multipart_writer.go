@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/avast/retry-go/v4"
@@ -23,9 +25,12 @@ type MultiPartWriter struct {
 	cancel context.CancelFunc
 	cfg    Cfg
 
+	writeMu     sync.Mutex
 	initialized bool
-	isBlob      bool
+	closed      bool
+	aborted     bool
 
+	isBlob   bool
 	uploadID string
 
 	curPartNo int
@@ -45,28 +50,43 @@ type MultiPartWriter struct {
 func NewMultiPartWriter(ctx context.Context, cfg Cfg) *MultiPartWriter {
 	cfg.setDefaults()
 	w := &MultiPartWriter{
-		ctx:     ctx,
 		cfg:     cfg,
 		isBlob:  ossutil.IsAzblob(cfg.URL),
 		closeCh: make(chan struct{}),
 	}
+	w.ctx, w.cancel = context.WithCancel(ctx)
 
 	w.closeOnce = sync.OnceValue(func() error {
 		close(w.closeCh)
-		if !w.initialized {
+
+		interrupted := false
+		if !w.writeMu.TryLock() {
+			interrupted = true
+			w.cancel()
+			w.writeMu.Lock()
+		}
+		w.closed = true
+		aborted := w.aborted
+		initialized := w.initialized
+		w.writeMu.Unlock()
+
+		if !initialized {
+			w.cancel()
 			return nil
 		}
 
 		w.parallelWg.Wait()
+		defer w.cancel()
 
-		ctxErr := w.ctx.Err()
-		w.cancel()
-
-		var err error
-		if w.uploadErrs.Has() || ctxErr != nil {
-			err = w.uploadErrs.LoadOnce()
-			if !w.uploadErrs.Has() {
+		ctxErr := ctx.Err()
+		if w.uploadErrs.Has() || aborted || interrupted || ctxErr != nil {
+			var err error
+			if w.uploadErrs.Has() {
+				err = w.uploadErrs.LoadOnce()
+			} else if ctxErr != nil {
 				err = ctxErr
+			} else if interrupted && !aborted {
+				err = errWriterClosed
 			}
 			if abortErr := w.abort(); abortErr != nil {
 				err = errors.Join(err, abortErr)
@@ -74,7 +94,7 @@ func NewMultiPartWriter(ctx context.Context, cfg Cfg) *MultiPartWriter {
 			return err
 		}
 
-		err = w.complete()
+		err := w.complete()
 		if err != nil {
 			if abortErr := w.abort(); abortErr != nil {
 				err = errors.Join(err, abortErr)
@@ -101,6 +121,12 @@ type uploadPartResult struct {
 }
 
 func (w *MultiPartWriter) Write(p []byte) (int, error) {
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+
+	if w.closed {
+		return 0, errWriterClosed
+	}
 	select {
 	case <-w.ctx.Done():
 		if err := w.uploadErrs.Load(); err != nil {
@@ -108,6 +134,9 @@ func (w *MultiPartWriter) Write(p []byte) (int, error) {
 		}
 		return 0, w.ctx.Err()
 	case <-w.closeCh:
+		if len(p) > 0 {
+			w.aborted = true
+		}
 		return 0, errWriterClosed
 	default:
 	}
@@ -120,8 +149,7 @@ func (w *MultiPartWriter) Write(p []byte) (int, error) {
 		return 0, nil
 	}
 
-	err := w.init()
-	if err != nil {
+	if err := w.initLocked(); err != nil {
 		return 0, err
 	}
 
@@ -136,9 +164,18 @@ func (w *MultiPartWriter) Write(p []byte) (int, error) {
 			b = make([]byte, len(p))
 		}
 
-		b = b[:cap(b)]
-		nc := copy(b, p)
-		req := &uploadPartReq{partNo: w.curPartNo, b: b[:nc]}
+		b = b[:len(p)]
+		copy(b, p)
+		req := &uploadPartReq{partNo: w.curPartNo, b: b}
+
+		select {
+		case <-w.closeCh:
+			w.recycleBuf(b)
+			w.aborted = true
+			return 0, errWriterClosed
+		default:
+		}
+
 		select {
 		case w.parallelUploadPartReqCh <- req:
 			w.curPartNo++
@@ -151,6 +188,7 @@ func (w *MultiPartWriter) Write(p []byte) (int, error) {
 			return 0, w.ctx.Err()
 		case <-w.closeCh:
 			w.recycleBuf(b)
+			w.aborted = true
 			return 0, errWriterClosed
 		}
 	}
@@ -158,9 +196,8 @@ func (w *MultiPartWriter) Write(p []byte) (int, error) {
 	r := w.retryUploadPart(w.curPartNo, p)
 	w.curPartNo++
 	if r.err != nil {
-		err = errs.Wrap(r.err, "upload part failed")
-		w.uploadErrs.Add(err)
-		return 0, err
+		w.uploadErrs.Add(errs.Wrap(r.err, "upload part failed"))
+		return 0, w.uploadErrs.Load()
 	}
 	w.handleResult(r)
 
@@ -194,22 +231,31 @@ func (w *MultiPartWriter) Close() error {
 	return w.closeOnce()
 }
 
-func (w *MultiPartWriter) init() error {
+func (w *MultiPartWriter) initLocked() error {
 	if w.initialized {
 		return nil
 	}
 
-	var err error
 	if !w.isBlob {
-		w.uploadID, err = w.initMultiPart()
+		uploadID, err := w.initMultiPart()
 		if err != nil {
 			return errs.Wrap(err, "init multi part failed")
 		}
+		w.uploadID = uploadID
 	}
 
-	w.ctx, w.cancel = context.WithCancel(w.ctx)
 	w.initialized = true
 	w.curPartNo = 1
+
+	select {
+	case <-w.closeCh:
+		w.aborted = true
+		return errWriterClosed
+	case <-w.ctx.Done():
+		return w.ctx.Err()
+	default:
+	}
+
 	if w.cfg.Parallel > 1 {
 		w.bufCh = make(chan []byte, w.cfg.Parallel+1)
 		w.parallelWg.Add(w.cfg.Parallel)
@@ -264,17 +310,19 @@ func (w *MultiPartWriter) abort() error {
 		respStatusCode int
 		respBody       = bytes.NewBuffer(nil)
 	)
-	url := w.cfg.URL + "?uploadId=" + w.uploadID
+	reqURL := appendQuery(w.cfg.URL, "uploadId="+url.QueryEscape(w.uploadID))
 	err := retry.Do(
 		func() error {
 			respBody.Reset()
-			return httpc.DoTimeout(context.Background(), w.cfg.Timeout, http.MethodDelete, url,
+			respStatusCode = 0
+			return httpc.DoTimeout(context.Background(), w.cfg.Timeout, http.MethodDelete, reqURL,
 				httpc.ReqOptionFunc(w.addAuth),
 				httpc.CheckStatusCode(respBody, &respStatusCode, http.StatusNoContent, http.StatusOK, http.StatusNotFound),
 			)
 		},
 		retry.LastErrorOnly(true),
 		retry.Attempts(uint(w.cfg.Retry)),
+		retry.RetryIf(retryable),
 	)
 	if err != nil {
 		return errs.Wrapf(err, "retry do abort multipart request fail, resp status code: %d, resp body: %s", respStatusCode, respBody.String())
@@ -301,12 +349,14 @@ func (w *MultiPartWriter) complete() error {
 	}
 
 	if len(w.blockList) == 0 && len(w.parts) == 0 {
+		if !w.isBlob && w.uploadID != "" {
+			return w.abort()
+		}
 		return nil
 	}
 
 	var (
-		url             string
-		err             error
+		reqURL          string
 		body            any
 		checkStatusCode int
 		respStatusCode  int
@@ -316,30 +366,43 @@ func (w *MultiPartWriter) complete() error {
 	)
 
 	if w.isBlob {
-		url = w.cfg.URL + "?comp=blocklist"
+		reqURL = appendQuery(w.cfg.URL, "comp=blocklist")
 		checkStatusCode = http.StatusCreated
 		body = &BlockList{Latest: w.blockList}
 		contentType = httpu.MIMEPlainUTF8
 		method = http.MethodPut
 	} else {
-		url = w.cfg.URL + "?uploadId=" + w.uploadID
+		reqURL = appendQuery(w.cfg.URL, "uploadId="+url.QueryEscape(w.uploadID))
 		checkStatusCode = http.StatusOK
 		body = &CompleteMultipartUpload{Parts: w.parts}
 		contentType = httpu.MIMEXML
 		method = http.MethodPost
 	}
 
-	err = retry.Do(
+	err := retry.Do(
 		func() error {
 			respBody.Reset()
-			return httpc.DoTimeout(context.Background(), w.cfg.Timeout, method, url,
+			respStatusCode = 0
+			opts := []httpc.Option{
 				httpc.WithBodyMarshal(body, contentType, xml.Marshal),
 				httpc.ReqOptionFunc(w.addAuth),
 				httpc.CheckStatusCode(respBody, &respStatusCode, checkStatusCode),
-			)
+			}
+			if !w.isBlob {
+				opts = append(opts, httpc.ToWriter(respBody, nil))
+			}
+			if err := httpc.DoTimeout(w.ctx, w.cfg.Timeout, method, reqURL, opts...); err != nil {
+				return err
+			}
+			if !w.isBlob && bytes.Contains(respBody.Bytes(), []byte("<Error>")) {
+				return errs.Errorf("complete multipart returned error body: %s", respBody.String())
+			}
+			return nil
 		},
 		retry.LastErrorOnly(true),
 		retry.Attempts(uint(w.cfg.Retry)),
+		retry.RetryIf(retryable),
+		retry.Context(w.ctx),
 	)
 
 	if err != nil {
@@ -356,13 +419,14 @@ func (w *MultiPartWriter) initMultiPart() (string, error) {
 	var (
 		respStatusCode int
 		respBody       = bytes.NewBuffer(nil)
-		err            error
 	)
 	result := &InitiateMultipartUploadResult{}
-	err = retry.Do(
+	reqURL := appendQuery(w.cfg.URL, "uploads")
+	err := retry.Do(
 		func() error {
 			respBody.Reset()
-			return httpc.PostTimeout(w.ctx, w.cfg.Timeout, w.cfg.URL+"?uploads",
+			respStatusCode = 0
+			return httpc.PostTimeout(w.ctx, w.cfg.Timeout, reqURL,
 				httpc.ReqOptionFunc(w.addAuth),
 				httpc.CheckStatusCode(respBody, &respStatusCode, http.StatusOK),
 				httpc.ToWriter(respBody, nil),
@@ -370,6 +434,7 @@ func (w *MultiPartWriter) initMultiPart() (string, error) {
 		},
 		retry.LastErrorOnly(true),
 		retry.Attempts(uint(w.cfg.Retry)),
+		retry.RetryIf(retryable),
 		retry.Context(w.ctx),
 	)
 
@@ -380,6 +445,10 @@ func (w *MultiPartWriter) initMultiPart() (string, error) {
 	err = xml.Unmarshal(respBody.Bytes(), result)
 	if err != nil {
 		return "", errs.Wrap(err, "xml unmarshal fail")
+	}
+
+	if result.UploadID == "" {
+		return "", errs.Errorf("empty upload id, resp body: %s", respBody.String())
 	}
 
 	return result.UploadID, nil
@@ -394,6 +463,7 @@ func (w *MultiPartWriter) retryUploadPart(partNo int, b []byte) uploadPartResult
 		},
 		retry.Attempts(uint(w.cfg.Retry)),
 		retry.LastErrorOnly(true),
+		retry.RetryIf(retryable),
 		retry.Context(w.ctx),
 	)
 	if err != nil && r.err == nil {
@@ -404,29 +474,25 @@ func (w *MultiPartWriter) retryUploadPart(partNo int, b []byte) uploadPartResult
 
 func (w *MultiPartWriter) uploadPart(partNo int, opts ...httpc.Option) uploadPartResult {
 	var (
-		url            string
+		reqURL         string
 		checkStatus    httpc.Option
 		respStatusCode int
 		respBody       = bytes.NewBuffer(nil)
 		etag           string
-		err            error
 	)
 	if w.isBlob {
 		blockID := base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "%08d", partNo))
 		etag = blockID
-		url = fmt.Sprintf("%s?comp=block&blockid=%s", w.cfg.URL, blockID)
+		reqURL = appendQuery(w.cfg.URL, fmt.Sprintf("comp=block&blockid=%s", url.QueryEscape(blockID)))
 		checkStatus = httpc.CheckStatusCode(respBody, &respStatusCode, http.StatusCreated)
 	} else {
-		url = fmt.Sprintf("%s?partNumber=%d&uploadId=%s", w.cfg.URL, partNo, w.uploadID)
+		reqURL = appendQuery(w.cfg.URL, fmt.Sprintf("partNumber=%d&uploadId=%s", partNo, url.QueryEscape(w.uploadID)))
 		checkStatus = httpc.CheckStatusCode(respBody, &respStatusCode, http.StatusOK)
 	}
 
-	err = w.upload(url, append(opts, checkStatus, httpc.RespOptionFunc(func(resp *http.Response) error {
+	err := w.upload(reqURL, append(opts, checkStatus, httpc.RespOptionFunc(func(resp *http.Response) error {
 		if !w.isBlob {
-			etag = resp.Header.Get("Etag")
-			if etag == "" {
-				etag = resp.Header.Get("ETag")
-			}
+			etag = resp.Header.Get(httpu.HeaderETag)
 		}
 		return nil
 	}))...)
@@ -435,7 +501,7 @@ func (w *MultiPartWriter) uploadPart(partNo int, opts ...httpc.Option) uploadPar
 		partNo: partNo,
 	}
 	if err != nil {
-		r.err = errs.Wrapf(err, "upload failed with max retry, resp status code: %d, resp body: %s", respStatusCode, respBody.String())
+		r.err = errs.Wrapf(err, "upload part failed, resp status code: %d, resp body: %s", respStatusCode, respBody.String())
 		return r
 	}
 
@@ -456,12 +522,32 @@ func (w *MultiPartWriter) uploadPart(partNo int, opts ...httpc.Option) uploadPar
 	return r
 }
 
-func (w *MultiPartWriter) upload(url string, opts ...httpc.Option) error {
+func (w *MultiPartWriter) upload(reqURL string, opts ...httpc.Option) error {
 	allOpts := make([]httpc.Option, 0, len(opts)+1)
 	allOpts = append(allOpts, opts...)
 	allOpts = append(allOpts, httpc.ReqOptionFunc(w.addAuth))
 
-	return httpc.PutTimeout(w.ctx, w.cfg.Timeout, url, allOpts...)
+	return httpc.PutTimeout(w.ctx, w.cfg.Timeout, reqURL, allOpts...)
+}
+
+func appendQuery(rawURL, query string) string {
+	if strings.ContainsRune(rawURL, '?') {
+		return rawURL + "&" + query
+	}
+	return rawURL + "?" + query
+}
+
+func retryable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if statusErr, ok := errors.AsType[httpc.StatusCodeError](err); ok {
+		code := int(statusErr)
+		return code >= http.StatusInternalServerError ||
+			code == http.StatusRequestTimeout ||
+			code == http.StatusTooManyRequests
+	}
+	return true
 }
 
 type InitiateMultipartUploadResult struct {

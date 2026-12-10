@@ -3,9 +3,11 @@ package profd
 import (
 	"context"
 	"crypto/subtle"
+	"net"
 	"net/http"
 	"net/http/pprof"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,7 +33,6 @@ type profd struct {
 	*zerolog.Logger
 
 	cfg Cfg
-	ctx context.Context
 
 	prettystackMu       sync.Mutex
 	prettystackLastTime time.Time
@@ -48,45 +49,54 @@ func New() boot.Daemon {
 func (p *profd) Init(ctx context.Context) error {
 	p.Logger = zerolog.Ctx(ctx)
 
+	prefix := normalizePrefix(p.cfg.HTTPURLPrefix)
+
 	if p.cfg.EnableStatsViz || p.cfg.EnableWebProf || p.cfg.EnableWebPrettyTrace {
 		p.httpd = boot.Get[httpd.HTTPd](httpd.DaemonTypeHTTPd)
 	}
 
 	var err error
 	if p.cfg.EnableStatsViz {
-		p.statsvizServer, err = statsviz.NewServer()
+		statsvizRoot := prefix + "/debug/statsviz"
+		p.statsvizServer, err = statsviz.NewServer(statsviz.Root(statsvizRoot))
 		if err != nil {
 			return errs.Wrap(err, "init statsviz failed")
-		} else {
-			p.httpd.Handle(p.cfg.HTTPURLPrefix+"/debug/statsviz/", p.midSecure(p.statsvizServer.Index()))
-			p.httpd.Handle(p.cfg.HTTPURLPrefix+"/debug/statsviz/ws", p.midSecure(p.statsvizServer.Ws()))
 		}
+		p.httpd.Handle(statsvizRoot+"/", p.midSecure(p.statsvizServer.Index()))
+		p.httpd.Handle(statsvizRoot+"/ws", p.midSecure(p.statsvizServer.Ws()))
 	}
 
 	if p.cfg.EnableWebProf {
-		p.httpd.Handle(p.cfg.HTTPURLPrefix+"/debug/pprof/", p.midSecure(pprof.Index))
-		p.httpd.Handle(p.cfg.HTTPURLPrefix+"/debug/pprof/cmdline", p.midSecure(pprof.Cmdline))
-		p.httpd.Handle(p.cfg.HTTPURLPrefix+"/debug/pprof/profile", p.midSecure(pprof.Profile))
-		p.httpd.Handle(p.cfg.HTTPURLPrefix+"/debug/pprof/symbol", p.midSecure(pprof.Symbol))
-		p.httpd.Handle(p.cfg.HTTPURLPrefix+"/debug/pprof/trace", p.midSecure(pprof.Trace))
-		p.httpd.Handle(p.cfg.HTTPURLPrefix+"/debug/pprof/allocs", p.midSecure(pprof.Handler("allocs").ServeHTTP))
-		p.httpd.Handle(p.cfg.HTTPURLPrefix+"/debug/pprof/block", p.midSecure(pprof.Handler("block").ServeHTTP))
-		p.httpd.Handle(p.cfg.HTTPURLPrefix+"/debug/pprof/goroutine", p.midSecure(pprof.Handler("goroutine").ServeHTTP))
-		p.httpd.Handle(p.cfg.HTTPURLPrefix+"/debug/pprof/goroutineleak", p.midSecure(pprof.Handler("goroutineleak").ServeHTTP))
-		p.httpd.Handle(p.cfg.HTTPURLPrefix+"/debug/pprof/heap", p.midSecure(pprof.Handler("heap").ServeHTTP))
-		p.httpd.Handle(p.cfg.HTTPURLPrefix+"/debug/pprof/mutex", p.midSecure(pprof.Handler("mutex").ServeHTTP))
-		p.httpd.Handle(p.cfg.HTTPURLPrefix+"/debug/pprof/threadcreate", p.midSecure(pprof.Handler("threadcreate").ServeHTTP))
+		pprofIndex := http.HandlerFunc(pprof.Index)
+		if prefix != "" {
+			pprofIndex = http.StripPrefix(prefix, pprofIndex).ServeHTTP
+		}
 
-		p.httpd.Handle(p.cfg.HTTPURLPrefix+"/debug/fgprof", p.midSecure(fgprof.Handler().ServeHTTP))
+		p.httpd.Handle(prefix+"/debug/pprof/", p.midSecure(pprofIndex))
+		p.httpd.Handle(prefix+"/debug/pprof/cmdline", p.midSecure(pprof.Cmdline))
+		p.httpd.Handle(prefix+"/debug/pprof/profile", p.midSecure(pprof.Profile))
+		p.httpd.Handle(prefix+"/debug/pprof/symbol", p.midSecure(pprof.Symbol))
+		p.httpd.Handle(prefix+"/debug/pprof/trace", p.midSecure(pprof.Trace))
+		p.httpd.Handle(prefix+"/debug/pprof/allocs", p.midSecure(pprof.Handler("allocs").ServeHTTP))
+		p.httpd.Handle(prefix+"/debug/pprof/block", p.midSecure(pprof.Handler("block").ServeHTTP))
+		p.httpd.Handle(prefix+"/debug/pprof/goroutine", p.midSecure(pprof.Handler("goroutine").ServeHTTP))
+		p.httpd.Handle(prefix+"/debug/pprof/goroutineleak", p.midSecure(pprof.Handler("goroutineleak").ServeHTTP))
+		p.httpd.Handle(prefix+"/debug/pprof/heap", p.midSecure(pprof.Handler("heap").ServeHTTP))
+		p.httpd.Handle(prefix+"/debug/pprof/mutex", p.midSecure(pprof.Handler("mutex").ServeHTTP))
+		p.httpd.Handle(prefix+"/debug/pprof/threadcreate", p.midSecure(pprof.Handler("threadcreate").ServeHTTP))
+
+		p.httpd.Handle(prefix+"/debug/fgprof", p.midSecure(fgprof.Handler().ServeHTTP))
 	}
 
 	if p.cfg.EnableWebPrettyTrace {
-		p.httpd.Handle(p.cfg.HTTPURLPrefix+"/debug/prettytrace", p.midSecure(p.prettytrace))
+		p.httpd.Handle(prefix+"/debug/prettytrace", p.midSecure(p.prettytrace))
 	}
 
 	if p.cfg.EnableGoPs {
-		err := agent.Listen(agent.Options{Addr: p.cfg.GoPsAddr})
-		if err != nil {
+		if err := validateGoPsAddr(p.cfg.GoPsAddr, p.cfg.AllowRemote); err != nil {
+			return err
+		}
+		if err := agent.Listen(agent.Options{Addr: p.cfg.GoPsAddr}); err != nil {
 			return errs.Wrap(err, "init gops agent failed")
 		}
 	}
@@ -96,7 +106,9 @@ func (p *profd) Init(ctx context.Context) error {
 
 func (p *profd) Run(ctx context.Context) error {
 	<-ctx.Done()
-	agent.Close()
+	if p.cfg.EnableGoPs {
+		agent.Close()
+	}
 	return ctx.Err()
 }
 
@@ -113,6 +125,10 @@ func (p *profd) midSecure(f http.HandlerFunc) http.HandlerFunc {
 		if !p.secure(w, r) {
 			return
 		}
+
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Time{})
+		_ = rc.SetReadDeadline(time.Time{})
 
 		f(w, r)
 	}
@@ -152,6 +168,36 @@ func peerAddr(r *http.Request) (netip.Addr, bool) {
 		return addr.WithZone("").Unmap(), true
 	}
 	return netip.Addr{}, false
+}
+
+func normalizePrefix(prefix string) string {
+	prefix = strings.TrimSpace(prefix)
+	prefix = strings.Trim(prefix, "/")
+	if prefix == "" {
+		return ""
+	}
+	return "/" + prefix
+}
+
+func validateGoPsAddr(addr string, allowRemote bool) error {
+	if addr == "" || allowRemote {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return errs.Wrapf(err, "invalid gops addr: %s", addr)
+	}
+	if host == "" {
+		return errs.Errorf("gops addr listens on all interfaces while allowRemote is false: %s", addr)
+	}
+	if strings.EqualFold(host, "localhost") {
+		return nil
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil || !ip.WithZone("").Unmap().IsLoopback() {
+		return errs.Errorf("gops addr is not loopback while allowRemote is false: %s", addr)
+	}
+	return nil
 }
 
 func (p *profd) auth(w http.ResponseWriter, r *http.Request) bool {

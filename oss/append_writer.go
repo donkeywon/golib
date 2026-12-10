@@ -13,8 +13,6 @@ import (
 	"github.com/donkeywon/golib/util/ossutil"
 )
 
-const appendURLSuffix = "?append"
-
 type AppendWriter struct {
 	ctx         context.Context
 	cfg         Cfg
@@ -77,6 +75,7 @@ func (w *AppendWriter) init() error {
 		retry.Attempts(uint(w.cfg.Retry)),
 		retry.LastErrorOnly(true),
 		retry.Context(w.ctx),
+		retry.RetryIf(retryable),
 	)
 	if err != nil {
 		return errs.Wrap(err, "create append blob failed")
@@ -97,6 +96,7 @@ func (w *AppendWriter) retryAppendPart(p []byte) error {
 		retry.Attempts(uint(w.cfg.Retry)),
 		retry.LastErrorOnly(true),
 		retry.Context(w.ctx),
+		retry.RetryIf(retryable),
 	)
 }
 
@@ -112,13 +112,13 @@ func (w *AppendWriter) appendPart(opts ...httpc.Option) error {
 	allOpts = append(allOpts, opts...)
 	allOpts = append(allOpts, httpc.ToWriter(respBody, nil))
 	if w.isBlob {
-		url = w.cfg.URL + "?comp=appendblock"
+		url = appendQuery(w.cfg.URL, "comp=appendblock")
 		allOpts = append(allOpts,
 			httpc.WithHeaders(ossutil.HeaderAzblobAppendPositionHeader, strconv.FormatInt(w.offset, 10)),
 			httpc.CheckStatusCode(respBody, &respStatusCode, http.StatusCreated),
 		)
 	} else {
-		url = w.cfg.URL + appendURLSuffix + fmt.Sprintf("&position=%d", w.offset)
+		url = appendQuery(w.cfg.URL, fmt.Sprintf("append&position=%d", w.offset))
 		allOpts = append(allOpts, httpc.CheckStatusCode(respBody, &respStatusCode, http.StatusOK))
 	}
 
