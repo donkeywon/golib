@@ -12,6 +12,10 @@ import (
 	"github.com/donkeywon/golib/util/reflects"
 )
 
+func init() {
+	boot.RegCfgProvider(defaultSvcd)
+}
+
 const DaemonTypeSvcd boot.DaemonType = "svcd"
 
 type Namespace string
