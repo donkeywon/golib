@@ -20,6 +20,8 @@ import (
 	"github.com/donkeywon/golib/util/ossutil"
 )
 
+// MultiPartWriter for s3 storage.
+// MUST use with [bufio.NewWriterSize].
 type MultiPartWriter struct {
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -537,8 +539,13 @@ func appendQuery(rawURL, query string) string {
 	return rawURL + "?" + query
 }
 
+var errInvalidNextPosition = errors.New("invalid next append position")
+
 func retryable(err error) bool {
 	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, errInvalidNextPosition) {
 		return false
 	}
 	if statusErr, ok := errors.AsType[httpc.StatusCodeError](err); ok {

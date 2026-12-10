@@ -46,7 +46,22 @@ func (r *Registry) Reg[P Plugin, C any](typ any, creator Creator[P], cfgCreator 
 				return
 			}
 
-			SetCfg(p, cfgAny.(C))
+			switch c := cfgAny.(type) {
+			case C:
+				SetCfg(p, c)
+			case *C:
+				if reflects.IsNil(p) {
+					panic(fmt.Sprintf("nil plugin: %#v", p))
+				}
+				if sp, ok := p.(CfgSetter[*C]); ok {
+					sp.SetCfg(c)
+					return
+				}
+				SetCfg(p, *c)
+			default:
+				want := reflect.TypeFor[C]()
+				panic(fmt.Sprintf("plugin cfg type mismatch: want %v or *%v, got %T (type: %+v)", want, want, cfgAny, typ))
+			}
 		}
 	} else {
 		delete(r.pluginCfgCreators, typ)
@@ -170,7 +185,7 @@ func setCfgReflect(p any, cfg any) {
 }
 
 func SetCfg[C any](p any, cfg C) {
-	if p == nil {
+	if reflects.IsNil(p) {
 		panic("nil plugin")
 	}
 	if sp, ok := p.(CfgSetter[C]); ok {
@@ -187,18 +202,6 @@ func SetCfg[C any](p any, cfg C) {
 	}
 
 	setCfgReflect(p, cfg)
-}
-
-func isNil(v any, rv reflect.Value) bool {
-	if v == nil {
-		return true
-	}
-	switch rv.Kind() {
-	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface,
-		reflect.Func, reflect.Chan:
-		return rv.IsNil()
-	}
-	return false
 }
 
 func Reg[P Plugin, C any](typ any, creator Creator[P], cfgCreator CfgCreator[C]) {

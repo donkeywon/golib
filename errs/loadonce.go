@@ -28,6 +28,13 @@ func (e *LoadOnceError) LoadOnce() error {
 }
 
 func (e *LoadOnceError) Load() error {
+	e.mu.RLock()
+	count := len(e.errs)
+	e.mu.RUnlock()
+	if count == 0 {
+		return nil
+	}
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if len(e.errs) == 0 {
@@ -44,6 +51,7 @@ func (e *LoadOnceError) Add(err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.errs = append(e.errs, err)
+	e.loaded = false
 }
 
 func joinErrors(errs []error) error {

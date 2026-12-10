@@ -138,10 +138,10 @@ func (w *AppendWriter) appendPart(opts ...httpc.Option) error {
 
 	pos, exists, err := ossutil.GetNextPositionFromResponseHeader(header)
 	if err != nil {
-		return errs.Wrap(err, "failed to get next position from response")
+		return errs.Wrapf(errInvalidNextPosition, "failed to get next position from response: %v", err)
 	}
 	if !exists {
-		return errs.Errorf("next position not exists in response")
+		return errs.Wrap(errInvalidNextPosition, "next position not exists in response")
 	}
 	w.offset = int64(pos)
 	return nil
