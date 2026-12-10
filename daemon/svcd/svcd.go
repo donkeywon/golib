@@ -71,6 +71,11 @@ func (s *Svcd) Init(ctx context.Context) error {
 			return errs.Errorf("nil svc: %s", fqn)
 		}
 
+		err := ins.Init(ctx)
+		if err != nil {
+			return errs.Wrapf(err, "init svc failed: %s", fqn)
+		}
+
 		s.svcMap[fqn] = ins
 		if setter, hasCfg := s.svcCfgSetters[fqn]; hasCfg {
 			setter(ins)
