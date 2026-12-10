@@ -187,7 +187,7 @@ func (td *taskd) StopTask(ctx context.Context, taskID string) error {
 
 	_, success = ti.changeState(TaskStatePending, TaskStateStopping)
 	if success {
-		td.removeTaskInfo(taskID, ti)
+		// clean by defer in submit
 		ti.cancel()
 		return nil
 	}
@@ -259,9 +259,12 @@ func (td *taskd) OnTaskDone(hooks ...Hook) {
 }
 
 func (td *taskd) submit(ti *taskInfo, wait bool) error {
+	id := ti.task.Cfg().ID
+	var entered atomic.Bool
 	f := func() (err error) {
+		entered.Store(true)
 		defer ti.cancel()
-		defer td.removeTaskInfo(ti.task.Cfg().ID, ti)
+		defer td.removeTaskInfo(id, ti)
 		defer func() {
 			if p := recover(); p != nil {
 				err = errs.PanicToErrWithMsg(p, "panic on running task")
@@ -271,12 +274,19 @@ func (td *taskd) submit(ti *taskInfo, wait bool) error {
 
 		oldState, success := ti.changeState(TaskStatePending, TaskStateRunning)
 		if !success {
-			td.l.Info().Str("task_id", ti.task.Cfg().ID).Str("task_state", oldState.String()).Msg("task state changed before running")
+			td.l.Info().Str("task_id", id).Str("task_state", oldState.String()).Msg("task state changed before running")
 			return errs.Wrapf(ErrTaskStateChangedBeforeRunning, "current state: %s", oldState.String())
 		}
 
 		td.hookTask(ti.ctx, ti.task, nil, td.runHooks, "run", &HookExtraData{Wait: wait})
 		return ti.task.Run(ti.ctx)
+	}
+
+	select {
+	case <-td.ctx.Done():
+		td.removeTaskInfo(id, ti)
+		return ErrStopping
+	default:
 	}
 
 	old, success := ti.changeState(TaskStateUnknown, TaskStatePending)
@@ -285,27 +295,32 @@ func (td *taskd) submit(ti *taskInfo, wait bool) error {
 	}
 
 	pt := td.pool.SubmitErr(f)
-	select {
-	case <-pt.Done():
-		err := pt.Wait()
-		if err != nil {
-			td.removeTaskInfo(ti.task.Cfg().ID, ti)
-			if errors.Is(err, pond.ErrPoolStopped) {
-				return ErrStopping
+	if !wait {
+		select {
+		case <-pt.Done():
+			if !entered.Load() {
+				td.removeTaskInfo(id, ti)
+				if err := pt.Wait(); err != nil {
+					if errors.Is(err, pond.ErrPoolStopped) || td.ctx.Err() != nil {
+						return ErrStopping
+					}
+					return errs.Wrapf(err, "run task failed: %s", id)
+				}
 			}
-			return errs.Wrapf(err, "run task failed: %s", ti.task.Cfg().ID)
+		default:
 		}
-	case <-td.ctx.Done():
-		td.removeTaskInfo(ti.task.Cfg().ID, ti)
-		return ErrStopping
-	default:
+		return nil
 	}
 
-	if wait {
-		err := pt.Wait()
-		if err != nil {
-			return errs.Wrapf(err, "run task failed: %s", ti.task.Cfg().ID)
+	err := pt.Wait()
+	if err != nil {
+		if !entered.Load() {
+			td.removeTaskInfo(id, ti)
+			if errors.Is(err, pond.ErrPoolStopped) || td.ctx.Err() != nil {
+				return ErrStopping
+			}
 		}
+		return errs.Wrapf(err, "run task failed: %s", id)
 	}
 	return nil
 }
@@ -333,7 +348,6 @@ func (td *taskd) createAndSubmit(ctx context.Context, taskCfg task.Cfg, wait boo
 		td.hookTask(ctx, t, err, td.createHooks, "create", hookExtra)
 		return t, errs.Wrapf(err, "create task failed")
 	}
-	td.hookTask(ctx, t, nil, td.createHooks, "create", hookExtra)
 
 	select {
 	case <-td.ctx.Done():
@@ -351,6 +365,8 @@ func (td *taskd) createAndSubmit(ctx context.Context, taskCfg task.Cfg, wait boo
 		ti.cancel()
 		return nil, ErrTaskAlreadyExists
 	}
+
+	td.hookTask(ctx, t, nil, td.createHooks, "create", hookExtra)
 
 	err = td.submit(ti, wait)
 	if err != nil {
