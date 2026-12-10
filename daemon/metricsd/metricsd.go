@@ -22,7 +22,7 @@ type Metricsd interface {
 	DecGauge(string)
 	IncCounter(string)
 	AddCounter(string, int)
-	AddCountInt64(string, int64)
+	AddCounterInt64(string, int64)
 	Metrics() *metrics.Set
 }
 
@@ -40,7 +40,7 @@ func New() boot.Daemon {
 func (p *metricsd) Init(ctx context.Context) error {
 	p.l = zerolog.Ctx(ctx)
 
-	p.httpd = boot.Get[httpd.HTTPd](httpd.DaemonTypeHTTPd)
+	p.httpd = boot.FromCtx(ctx).Get[httpd.HTTPd](httpd.DaemonTypeHTTPd)
 	p.httpd.Handle(p.cfg.HTTPEndpointPath, http.HandlerFunc(p.httpHandler))
 
 	return nil
@@ -79,7 +79,7 @@ func (p *metricsd) AddCounter(name string, v int) {
 	metrics.GetOrCreateCounter(name).Add(v)
 }
 
-func (p *metricsd) AddCountInt64(name string, v int64) {
+func (p *metricsd) AddCounterInt64(name string, v int64) {
 	metrics.GetOrCreateCounter(name).AddInt64(v)
 }
 

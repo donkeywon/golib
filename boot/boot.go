@@ -32,6 +32,8 @@ import (
 
 var defaultBooter = New()
 
+type ctxKeyBooter struct{}
+
 type Booter struct {
 	pluginRegistry *plugin.Registry
 
@@ -45,8 +47,16 @@ type Booter struct {
 	stopping atomic.Bool
 }
 
-func Default() *Booter {
-	return defaultBooter
+func FromCtx(ctx context.Context) *Booter {
+	b := ctx.Value(ctxKeyBooter{})
+	if b == nil {
+		panic("no booter found")
+	}
+	return b.(*Booter)
+}
+
+func WithCtx(ctx context.Context, b *Booter) context.Context {
+	return context.WithValue(ctx, ctxKeyBooter{}, b)
 }
 
 func New() *Booter {
@@ -110,12 +120,13 @@ func (b *Booter) Get[D Daemon](typ DaemonType) D {
 	return dd
 }
 
-func (b *Booter) Boot(opt ...Option) error {
+func (b *Booter) Boot(ctx context.Context, opt ...Option) error {
 	opts, cfgMap := b.parseFlagsAndLoadCfg(opt...)
 	l := buildLogger(&opts)
 	l.Info().Str("version", buildinfo.Version).Str("build_time", buildinfo.BuildTime).Str("revision", buildinfo.Revision).Time("commit_time", buildinfo.CommitTime).Msg("init")
 
-	ctx, cancel := context.WithCancelCause(context.Background())
+	var cancel context.CancelCauseFunc
+	ctx, cancel = context.WithCancelCause(WithCtx(ctx, b))
 	defer cancel(nil)
 	stopSignals := watchSignals(ctx, cancel)
 	defer stopSignals()
@@ -319,7 +330,7 @@ func (b *Booter) initDaemons(ctx context.Context, l *zerolog.Logger) error {
 func (b *Booter) runDaemons(ctx context.Context, options *booterOption, l *zerolog.Logger) error {
 	for _, daemonType := range b.daemonTypes {
 		di := b.daemonsMap[daemonType]
-		di.ctx, di.cancel = context.WithCancelCause(context.Background()) // no direct with ctx for stop in order
+		di.ctx, di.cancel = context.WithCancelCause(context.WithoutCancel(ctx)) // no direct with ctx for stop in order
 		di.ctx = l.With().Str("daemon", string(daemonType)).Logger().WithContext(di.ctx)
 	}
 
@@ -567,10 +578,6 @@ func RegCfgProvider(p AdditionalCfgProvider) *Booter {
 	return defaultBooter.RegCfgProvider(p)
 }
 
-func Get[D Daemon](typ DaemonType) D {
-	return defaultBooter.Get[D](typ)
-}
-
-func Boot(opt ...Option) error {
-	return defaultBooter.Boot(opt...)
+func Boot(ctx context.Context, opt ...Option) error {
+	return defaultBooter.Boot(ctx, opt...)
 }

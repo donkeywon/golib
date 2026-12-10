@@ -52,7 +52,7 @@ func (p *profd) Init(ctx context.Context) error {
 	prefix := normalizePrefix(p.cfg.HTTPURLPrefix)
 
 	if p.cfg.EnableStatsViz || p.cfg.EnableWebProf || p.cfg.EnableWebPrettyTrace {
-		p.httpd = boot.Get[httpd.HTTPd](httpd.DaemonTypeHTTPd)
+		p.httpd = boot.FromCtx(ctx).Get[httpd.HTTPd](httpd.DaemonTypeHTTPd)
 	}
 
 	var err error

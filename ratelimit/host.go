@@ -113,7 +113,7 @@ func (h *Host) Init(ctx context.Context) error {
 		Msg("nic rate limit info")
 
 	h.wg.Add(1)
-	go h.monitor(ctx)
+	go h.monitor(context.WithoutCancel(ctx))
 
 	return nil
 }

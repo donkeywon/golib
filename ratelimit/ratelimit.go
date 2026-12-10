@@ -9,13 +9,7 @@ import (
 	"github.com/donkeywon/golib/errs"
 	"github.com/donkeywon/golib/plugin"
 	"github.com/donkeywon/golib/util/yamls"
-	"github.com/goccy/go-yaml"
 	"github.com/tidwall/gjson"
-)
-
-var (
-	yamlTypePath, _ = yaml.PathString("$.type")
-	yamlCfgPath, _  = yaml.PathString("$.cfg")
 )
 
 type RxTxRateLimiter interface {

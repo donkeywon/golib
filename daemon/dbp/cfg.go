@@ -10,9 +10,9 @@ const (
 )
 
 type PoolCfg struct {
-	Name             string        `json:"name"                yaml:"name"`
-	Type             string        `json:"type"                yaml:"type"`
-	DSN              string        `json:"dsn"                 yaml:"dsn"`
+	Name             string        `json:"name"                yaml:"name"             validate:"required"`
+	Type             string        `json:"type"                yaml:"type"             validate:"required"`
+	DSN              string        `json:"dsn"                 yaml:"dsn"              validate:"required"`
 	MaxIdle          int           `json:"max_idle"            yaml:"maxIdle"`
 	MaxOpen          int           `json:"max_open"            yaml:"maxOpen"`
 	MaxLifeTime      time.Duration `json:"max_life_time"       yaml:"maxLifeTime"`
@@ -36,7 +36,7 @@ func (pc PoolCfg) MarshalFlag() (string, error) {
 }
 
 type Cfg struct {
-	Pools               []PoolCfg `env:"POOLS"                 env-delim:"\n" yaml:"pools"               long:"pools"                 description:"database connection pools"                                  validate:"required"`
+	Pools               []PoolCfg `env:"POOLS"                 env-delim:"\n" yaml:"pools"               long:"pools"                 description:"database connection pools"                                  validate:"required,dive"`
 	EnableExportMetrics bool      `env:"ENABLE_EXPORT_METRICS"                yaml:"enableExportMetrics" long:"enable-export-metrics" description:"export database conn pool metrics with prometheus protocol"`
 }
 

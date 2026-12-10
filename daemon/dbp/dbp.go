@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"io"
 	"strconv"
 	"time"
@@ -64,7 +65,7 @@ func (d *dbp) Init(ctx context.Context) error {
 		}
 	}
 	if d.cfg.EnableExportMetrics {
-		d.metricsd = boot.Get[metricsd.Metricsd](metricsd.DaemonTypeMetricsd)
+		d.metricsd = boot.FromCtx(ctx).Get[metricsd.Metricsd](metricsd.DaemonTypeMetricsd)
 		d.metricsd.Metrics().RegisterMetricsWriter(d.writeMetrics)
 	}
 	return nil
@@ -114,7 +115,7 @@ func (d *dbp) waitDBReady(ctx context.Context, db *sql.DB, name string, typ stri
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return errors.Join(ctx.Err(), err)
 		case <-t.C:
 			err = d.checkDBReady(ctx, db, readyQuery)
 			if err == nil {
