@@ -16,8 +16,8 @@ func init() {
 const TypeFixed Type = "fixed"
 
 type FixedCfg struct {
-	N     int
-	Burst int
+	N     int `json:"n"     yaml:"n"     validate:"gte=0"`
+	Burst int `json:"burst" yaml:"burst" validate:"gt=0"`
 }
 
 func NewFixedCfg() FixedCfg {

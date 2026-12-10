@@ -283,8 +283,35 @@ func (r *Reader) retryHead() error {
 	}, retry.Attempts(uint(r.opt.retry)), retry.LastErrorOnly(true), retry.RetryIf(retryable), retry.Context(r.ctx))
 }
 
+type writeError struct {
+	err error
+}
+
+func (e writeError) Error() string { return e.err.Error() }
+func (e writeError) Unwrap() error { return e.err }
+
+type readErrTracker struct {
+	r   io.Reader
+	err error
+}
+
+func (t *readErrTracker) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if err != nil && err != io.EOF {
+		t.err = err
+	}
+	return n, err
+}
+
+func (t *readErrTracker) isReadErr(err error) bool {
+	return t.err != nil && errors.Is(err, t.err)
+}
+
 func retryable(err error) bool {
 	if err == nil {
+		return false
+	}
+	if _, ok := errors.AsType[writeError](err); ok {
 		return false
 	}
 	if errors.Is(err, ErrObjectChanged) || errors.Is(err, ErrUnexpectedRange) {
@@ -348,6 +375,9 @@ func (r *Reader) retryRemainWriteTo(w io.Writer) (int64, error) {
 		retry.RetryIf(retryable),
 		retry.Context(r.ctx),
 	)
+	if we, ok := errors.AsType[writeError](err); ok {
+		return nw, we.err
+	}
 	return nw, err
 }
 
@@ -361,7 +391,12 @@ func (r *Reader) remainWriteTo(w io.Writer) (n int64, err error) {
 	}
 	defer respBody.Close()
 
-	return io.Copy(w, respBody)
+	tr := &readErrTracker{r: respBody}
+	n, err = io.Copy(w, tr)
+	if err != nil && !tr.isReadErr(err) {
+		return n, writeError{err: err}
+	}
+	return n, err
 }
 
 func (r *Reader) retryReadFromRemain(p []byte) (int, error) {
@@ -395,7 +430,7 @@ func (r *Reader) readFromRemain(p []byte) (n int, err error) {
 
 	n, err = iou.ReadFill(p, r.respBody)
 	atomic.AddInt64(&r.offset, int64(n))
-	if err != nil && err != io.EOF {
+	if err != nil {
 		r.respBody.Close()
 		r.respBody = nil
 	}

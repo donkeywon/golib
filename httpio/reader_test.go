@@ -691,15 +691,97 @@ func TestWriteTo_InitError(t *testing.T) {
 }
 
 func TestWriteTo_WriterError(t *testing.T) {
+	tests := []struct {
+		name    string
+		opts    []Option
+		wantGet int32
+	}{
+		{name: "no retry", wantGet: 1},
+		{name: "broken sink is not retried", opts: []Option{Retry(3)}, wantGet: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newTestServer(t, serverConfig{content: blob, supportRange: true})
+			r := s.reader(t, tt.opts...)
+			defer func() { _ = r.Close() }()
+
+			writeErr := errors.New("sink broken")
+			n, err := r.WriteTo(sinkFunc(func([]byte) (int, error) { return 0, writeErr }))
+
+			require.ErrorIs(t, err, writeErr)
+			require.Zero(t, n)
+			require.EqualValues(t, tt.wantGet, s.getHits.Load(), "a broken sink must not trigger another range request")
+		})
+	}
+}
+
+func TestWriteError(t *testing.T) {
+	inner := errors.New("disk full")
+	we := writeError{err: inner}
+
+	require.EqualError(t, we, inner.Error())
+	require.ErrorIs(t, we, inner)
+	require.False(t, retryable(we), "a destination write error must not be retried")
+	require.False(t, retryable(fmt.Errorf("wrapped: %w", we)))
+}
+
+func TestReadErrTracker(t *testing.T) {
+	readErr := errors.New("connection reset")
+
+	tests := []struct {
+		name        string
+		r           io.Reader
+		wantTracked error
+		probe       error
+		wantIsRead  bool
+	}{
+		{name: "plain eof is not tracked", r: strings.NewReader(""), probe: io.EOF},
+		{name: "source failure is tracked", r: errReader{err: readErr}, wantTracked: readErr, probe: readErr, wantIsRead: true},
+		{
+			name:        "wrapped source failure is still a read error",
+			r:           errReader{err: readErr},
+			wantTracked: readErr,
+			probe:       fmt.Errorf("copy: %w", readErr),
+			wantIsRead:  true,
+		},
+		{
+			name:        "a different error is not a read error",
+			r:           errReader{err: readErr},
+			wantTracked: readErr,
+			probe:       errors.New("disk full"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tracker := &readErrTracker{r: tt.r}
+			_, err := tracker.Read(make([]byte, 8))
+			require.Error(t, err, "every case reads until an error")
+
+			if tt.wantTracked == nil {
+				require.NoError(t, tracker.err)
+			} else {
+				require.ErrorIs(t, tracker.err, tt.wantTracked)
+			}
+			require.Equal(t, tt.wantIsRead, tracker.isReadErr(tt.probe))
+		})
+	}
+}
+
+func TestRead_EOFReleasesBody(t *testing.T) {
 	s := newTestServer(t, serverConfig{content: blob, supportRange: true})
 	r := s.reader(t)
 	defer func() { _ = r.Close() }()
 
-	writeErr := errors.New("sink broken")
-	n, err := r.WriteTo(sinkFunc(func([]byte) (int, error) { return 0, writeErr }))
+	got, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Equal(t, blob, got)
+	require.Nil(t, r.respBody, "the response body must be released once the range is drained")
 
-	require.ErrorIs(t, err, writeErr)
-	require.Zero(t, n)
+	_, err = r.Read(make([]byte, 4))
+	require.ErrorIs(t, err, io.EOF)
+	require.EqualValues(t, 1, s.getHits.Load(), "a drained reader must not issue another request")
 }
 
 // ── Close ──
