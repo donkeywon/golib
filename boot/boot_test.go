@@ -124,8 +124,6 @@ func TestNewAndDefault(t *testing.T) {
 	assert.NotNil(t, b.pluginRegistry)
 	assert.NotNil(t, b.additionalCfgMap)
 	assert.Empty(t, b.daemonTypes)
-
-	assert.Same(t, defaultBooter, Default())
 }
 
 func TestReg(t *testing.T) {
@@ -1431,7 +1429,7 @@ func TestBoot(t *testing.T) {
 			}
 
 			done := make(chan error, 1)
-			go func() { done <- b.Boot(opts...) }()
+			go func() { done <- b.Boot(t.Context(), opts...) }()
 
 			select {
 			case err := <-done:
@@ -1477,9 +1475,51 @@ func TestPackageLevelWrappers(t *testing.T) {
 	assert.Contains(t, defaultBooter.daemonTypes, typ)
 	assert.Contains(t, defaultBooter.additionalCfgKeys, "pkgtestcfg")
 
-	err := Boot(nopLoggerOpt())
+	err := Boot(t.Context(), nopLoggerOpt())
 	require.Error(t, err, "daemon 立即失败, Boot 应返回错误")
 	assert.Contains(t, err.Error(), "daemon failed: pkgtestdaemon")
 
-	assert.NotNil(t, Get[Daemon](typ))
+	assert.NotNil(t, defaultBooter.Get[Daemon](typ))
+}
+
+// ── ctx 传递 ───────────────────────────────────────────────────────────────
+
+func TestFromCtx(t *testing.T) {
+	b := New()
+
+	t.Run("round trip", func(t *testing.T) {
+		require.Same(t, b, FromCtx(WithCtx(t.Context(), b)))
+	})
+
+	t.Run("inner value wins", func(t *testing.T) {
+		outer := WithCtx(t.Context(), New())
+		inner := WithCtx(outer, b)
+
+		require.Same(t, b, FromCtx(inner))
+		require.NotSame(t, b, FromCtx(outer), "the outer context must keep its own booter")
+	})
+
+	t.Run("missing booter panics", func(t *testing.T) {
+		require.Panics(t, func() { FromCtx(t.Context()) })
+	})
+}
+
+func TestBootInjectsBooterIntoDaemonCtx(t *testing.T) {
+	withArgs(t, "prog")
+
+	var initBooter, runBooter *Booter
+	typ := DaemonType("ctxdaemon")
+
+	b := New()
+	b.Reg[any](typ, func() Daemon {
+		return &testDaemon{
+			initFn: func(ctx context.Context) error { initBooter = FromCtx(ctx); return nil },
+			runFn:  func(ctx context.Context) error { runBooter = FromCtx(ctx); return errBoom },
+		}
+	}, nil)
+
+	require.Error(t, b.Boot(t.Context(), nopLoggerOpt()))
+	require.Same(t, b, initBooter, "Init must see the booter in its context")
+	require.Same(t, b, runBooter, "Run must see the booter in its context")
+	require.IsType(t, &testDaemon{}, b.Get[*testDaemon](typ))
 }

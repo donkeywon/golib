@@ -1,6 +1,7 @@
 package iou
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -12,7 +13,8 @@ func TestNewKeepLastWriter(t *testing.T) {
 		for _, n := range []int{1, 8, 1024} {
 			w := NewKeepLastWriter(n)
 			require.NotNil(t, w)
-			assert.Len(t, w.b, n)
+			assert.Equal(t, n, w.maxCap)
+			assert.Empty(t, w.buf, "buffer 必须惰性分配, 构造时不能吃掉 n 字节")
 			assert.Empty(t, w.Bytes())
 			assert.False(t, w.Truncated())
 		}
@@ -63,6 +65,46 @@ func TestKeepLastWriter(t *testing.T) {
 			assert.Equal(t, tc.want, string(w.Bytes()))
 			assert.Equal(t, tc.wantWritten, w.written)
 			assert.Equal(t, tc.wantTruncated, w.Truncated())
+		})
+	}
+}
+
+// 惰性增长: 首次按 defaultKeepLastInitCap 起步, 之后翻倍, 最后跳到 maxCap。
+func TestKeepLastWriter_Grow(t *testing.T) {
+	const size = 10000
+
+	tests := []struct {
+		name    string
+		writes  []int
+		wantCap int
+	}{
+		{name: "first grow uses the default init cap", writes: []int{100}, wantCap: defaultKeepLastInitCap},
+		{name: "second grow doubles", writes: []int{100, 5000}, wantCap: defaultKeepLastInitCap * 2},
+		{name: "third grow jumps to max", writes: []int{100, 5000, 4000}, wantCap: size},
+		{name: "max cap reached by a single write", writes: []int{size}, wantCap: size},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			w := NewKeepLastWriter(size)
+
+			var all []byte
+			for i, n := range tc.writes {
+				p := bytes.Repeat([]byte{byte('a' + i)}, n)
+				all = append(all, p...)
+
+				nn, err := w.Write(p)
+				require.NoError(t, err)
+				require.Equal(t, n, nn)
+			}
+
+			assert.Equal(t, tc.wantCap, cap(w.buf), "growth 之后的容量")
+			want := all
+			if len(want) > size {
+				want = want[len(want)-size:]
+			}
+			assert.Equal(t, string(want), string(w.Bytes()))
+			assert.Equal(t, len(all) > size, w.Truncated())
 		})
 	}
 }
