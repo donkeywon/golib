@@ -427,13 +427,14 @@ func TestTaskd_SubmitTaskAndWait(t *testing.T) {
 
 func TestTaskd_StopTask(t *testing.T) {
 	tests := []struct {
-		name        string
-		setup       func(t *testing.T) (*taskd, *taskInfo)
-		wantErr     error
-		errText     string
-		wantExists  bool
-		wantCancel  bool
-		wantRemoved bool
+		name          string
+		setup         func(t *testing.T) (*taskd, *taskInfo)
+		wantErr       error
+		errText       string
+		wantExists    bool
+		wantCancel    bool
+		wantRemoved   bool
+		wantStopState TaskState
 	}{
 		{
 			name: "not ready",
@@ -470,13 +471,17 @@ func TestTaskd_StopTask(t *testing.T) {
 			wantRemoved: true,
 		},
 		{
-			name: "pending is dropped",
+			// The task is still sitting in the pond queue, so the entry must stay
+			// until the worker drains it, otherwise the same ID can be resubmitted
+			// while the old taskInfo is still alive.
+			name: "pending stays until the worker drains it",
 			setup: func(t *testing.T) (*taskd, *taskInfo) {
 				td := newTestTaskd(t)
 				return td, storeTaskInfo(t, td, newQuickTaskCfg("s1"), TaskStatePending)
 			},
-			wantCancel:  true,
-			wantRemoved: true,
+			wantCancel:    true,
+			wantExists:    true,
+			wantStopState: TaskStateStopping,
 		},
 		{
 			name: "running is canceled but stays until the goroutine exits",
@@ -528,6 +533,9 @@ func TestTaskd_StopTask(t *testing.T) {
 			}
 			if tt.wantCancel {
 				require.ErrorIs(t, ti.ctx.Err(), context.Canceled, "stopped task ctx must be canceled")
+			}
+			if tt.wantStopState != TaskStateUnknown {
+				require.Equal(t, tt.wantStopState, ti.getState())
 			}
 		})
 	}
@@ -711,70 +719,94 @@ func (h *hookCalls) snapshot() []string {
 
 // ── submit(white-box) ──
 
-func TestTaskd_Submit_StateChanged(t *testing.T) {
-	td := newTestTaskd(t)
-	ti := newTaskInfo(t, newQuickTaskCfg("t1"))
-	ti.state = TaskStateStopping
+func TestTaskd_Submit(t *testing.T) {
+	tests := []struct {
+		name    string
+		wait    bool
+		setup   func(t *testing.T, td *taskd) (*taskInfo, func(t *testing.T))
+		wantErr error
+		errText string
+	}{
+		{
+			name: "state changed before submit",
+			setup: func(t *testing.T, _ *taskd) (*taskInfo, func(t *testing.T)) {
+				ti := newTaskInfo(t, newQuickTaskCfg("t1"))
+				ti.state = TaskStateStopping
+				return ti, nil
+			},
+			errText: "task state changed before submit",
+		},
+		{
+			name: "taskd already stopping",
+			setup: func(t *testing.T, td *taskd) (*taskInfo, func(t *testing.T)) {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				td.ctx = ctx
+				return newTaskInfo(t, newBlockTaskCfg("t1", make(chan struct{}))), nil
+			},
+			wantErr: ErrStopping,
+		},
+		{
+			name: "pool stopped",
+			wait: true,
+			setup: func(t *testing.T, td *taskd) (*taskInfo, func(t *testing.T)) {
+				require.NoError(t, td.pool.Stop().Wait())
+				return newTaskInfo(t, newQuickTaskCfg("t1")), nil
+			},
+			wantErr: ErrStopping,
+		},
+		{
+			name: "task panic is reported by wait",
+			wait: true,
+			setup: func(t *testing.T, _ *taskd) (*taskInfo, func(t *testing.T)) {
+				return newTaskInfo(t, panicTaskCfg("t1")), nil
+			},
+			errText: "panic on running task",
+		},
+		{
+			name: "wait sees the run error",
+			wait: true,
+			setup: func(t *testing.T, _ *taskd) (*taskInfo, func(t *testing.T)) {
+				return newTaskInfo(t, panicTaskCfg("t1")), nil
+			},
+			errText: "run task failed",
+		},
+		{
+			name: "run hook sees no error",
+			wait: true,
+			setup: func(t *testing.T, td *taskd) (*taskInfo, func(t *testing.T)) {
+				var hookErr error
+				td.OnTaskRun(func(_ context.Context, _ *task.Task, err error, _ *HookExtraData) {
+					hookErr = err
+				})
+				return newTaskInfo(t, newQuickTaskCfg("t1")), func(t *testing.T) {
+					require.NoError(t, hookErr)
+				}
+			},
+		},
+	}
 
-	err := td.submit(ti, false)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			td := newTestTaskd(t)
+			ti, post := tt.setup(t, td)
 
-	require.ErrorContains(t, err, "task state changed before submit")
-}
+			err := td.submit(ti, tt.wait)
 
-func TestTaskd_Submit_PoolStopped(t *testing.T) {
-	td := newTestTaskd(t)
-	ti := newTaskInfo(t, newQuickTaskCfg("t1"))
-	require.NoError(t, td.pool.Stop().Wait())
-
-	err := td.submit(ti, true)
-
-	require.ErrorIs(t, err, ErrStopping)
-	require.False(t, td.IsTaskExists("t1"))
-}
-
-func TestTaskd_Submit_CtxDone(t *testing.T) {
-	td := newTestTaskd(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	td.ctx = ctx
-
-	ti := newTaskInfo(t, newBlockTaskCfg("t1", make(chan struct{})))
-	err := td.submit(ti, false)
-
-	require.ErrorIs(t, err, ErrStopping)
-	require.False(t, td.IsTaskExists("t1"))
-}
-
-func TestTaskd_Submit_WaitError(t *testing.T) {
-	td := newTestTaskd(t)
-
-	ti := newTaskInfo(t, panicTaskCfg("t1"))
-	err := td.submit(ti, true)
-
-	require.Error(t, err)
-	require.ErrorContains(t, err, "run task failed")
-}
-
-func TestTaskd_Submit_TaskPanic(t *testing.T) {
-	td := newTestTaskd(t)
-	ti := newTaskInfo(t, panicTaskCfg("t1"))
-
-	err := td.submit(ti, true)
-
-	require.ErrorContains(t, err, "panic on running task")
-	waitTaskRemoved(t, td, "t1")
-}
-
-func TestTaskd_Submit_RunHookSeesNoError(t *testing.T) {
-	td := newTestTaskd(t)
-	var gotErr error
-	td.OnTaskRun(func(_ context.Context, _ *task.Task, err error, _ *HookExtraData) {
-		gotErr = err
-	})
-
-	ti := newTaskInfo(t, newQuickTaskCfg("t1"))
-	require.NoError(t, td.submit(ti, true))
-	require.NoError(t, gotErr)
+			switch {
+			case tt.wantErr != nil:
+				require.ErrorIs(t, err, tt.wantErr)
+			case tt.errText != "":
+				require.ErrorContains(t, err, tt.errText)
+			default:
+				require.NoError(t, err)
+			}
+			require.False(t, td.IsTaskExists(ti.task.Cfg().ID))
+			if post != nil {
+				post(t)
+			}
+		})
+	}
 }
 
 // ── internals ──
