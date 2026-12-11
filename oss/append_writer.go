@@ -109,7 +109,7 @@ func (w *AppendWriter) appendPart(opts ...httpc.Option) error {
 		respBody       = bytes.NewBuffer(nil)
 		respStatusCode int
 		err            error
-		allOpts        = make([]httpc.Option, 0, len(opts)+3)
+		allOpts        = make([]httpc.Option, 0, len(opts)+6)
 	)
 
 	allOpts = append(allOpts, opts...)

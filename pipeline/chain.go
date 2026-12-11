@@ -190,6 +190,8 @@ func closeReaders(rs []io.Reader, force bool) error {
 	return errors.Join(allErr...)
 }
 
+var closePipeWriterGraceful = func(w *io.PipeWriter) error { return w.Close() }
+
 func closeWriter(w io.Writer, force bool) (err error) {
 	if reflects.IsNil(w) {
 		return nil
@@ -208,7 +210,7 @@ func closeWriter(w io.Writer, force bool) (err error) {
 			_ = c.CloseWithError(io.ErrClosedPipe)
 			return nil
 		}
-		if e := c.Close(); e != nil {
+		if e := closePipeWriterGraceful(c); e != nil {
 			err = errs.Wrapf(e, "close writer failed: %T", w)
 		}
 	case io.Closer:

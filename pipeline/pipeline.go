@@ -79,7 +79,7 @@ func (p *Pipeline) Run(ctx context.Context) error {
 	var osPipes []io.Closer
 	for i := range n - 1 {
 		if useOSPipe(&p.stages[i], &p.stages[i+1]) {
-			pr, pw, err := os.Pipe()
+			pr, pw, err := createOSPipe()
 			if err != nil {
 				if closeErr := closeSetupOnErr(osPipes, p.src, p.dst); closeErr != nil {
 					return errors.Join(errs.Wrap(err, "create os pipe failed"), errs.Wrap(closeErr, "close failed"))
@@ -133,10 +133,6 @@ func runStage(runCtx context.Context, cancel context.CancelFunc, idx int, w Work
 	)
 	doAbort := func() {
 		mu.Lock()
-		if finished || aborted {
-			mu.Unlock()
-			return
-		}
 		aborted = true
 		mu.Unlock()
 		in.abortAsync()
@@ -223,10 +219,15 @@ func runStage(runCtx context.Context, cancel context.CancelFunc, idx int, w Work
 	return nil
 }
 
+var (
+	createOSPipe         = os.Pipe
+	osPipeNeedsBothSides = runtime.GOOS == "windows"
+)
+
 func useOSPipe(upstream, downstream *stage) bool {
 	upZC := isZeroCopy(upstream.worker) && len(upstream.wWrappers) == 0
 	downZC := isZeroCopy(downstream.worker) && len(downstream.rWrappers) == 0
-	if runtime.GOOS == "windows" {
+	if osPipeNeedsBothSides {
 		return upZC && downZC
 	}
 	return upZC || downZC

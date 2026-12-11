@@ -34,8 +34,8 @@ func NewFixed() *Fixed {
 	return &Fixed{}
 }
 
-func (frl *Fixed) SetCfg(cfg any) {
-	frl.cfg = cfg.(FixedCfg)
+func (frl *Fixed) SetCfg(cfg FixedCfg) {
+	frl.cfg = cfg
 }
 
 func (frl *Fixed) Init(ctx context.Context) error {
@@ -51,6 +51,9 @@ func (frl *Fixed) Init(ctx context.Context) error {
 }
 
 func (frl *Fixed) waitN(ctx context.Context, n int, timeout time.Duration, rl *rate.Limiter) error {
+	if n < 0 {
+		return errs.Errorf("rate limit wait n must ge 0: %d", n)
+	}
 	if n == 0 {
 		return nil
 	}

@@ -406,11 +406,9 @@ func (r *raftd) ApplyLog(p []byte) (any, error) {
 	if r.r == nil {
 		return nil, ErrNotReady
 	}
-	var err error
 	f := r.r.Apply(p, r.cfg.ApplyTimeout)
-	err = f.Error()
-	if err != nil {
-		r.l.Error().Bytes("log", p).Err(err).Msg("failed to apply log to raft")
+	if err := f.Error(); err != nil {
+		r.l.Error().Int("log_size", len(p)).Err(err).Msg("failed to apply log to raft")
 		return nil, errs.Wrap(err, "failed to apply log to raft")
 	}
 
@@ -420,7 +418,7 @@ func (r *raftd) ApplyLog(p []byte) (any, error) {
 	}
 
 	if err, ok := resp.(error); ok {
-		r.l.Error().Bytes("log", p).Err(err).Msg("failed to apply log to raft")
+		r.l.Error().Int("log_size", len(p)).Err(err).Msg("failed to apply log in fsm")
 		return nil, errs.Wrap(err, "failed to apply log to raft")
 	}
 	return resp, nil

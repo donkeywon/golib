@@ -102,7 +102,7 @@ func (d *dbp) checkDup() error {
 }
 
 func (d *dbp) waitDBReady(ctx context.Context, db *sql.DB, name string, typ string, maxWait time.Duration, readyQuery string) error {
-	if maxWait == 0 {
+	if maxWait <= 0 {
 		return d.checkDBReady(ctx, db, readyQuery)
 	}
 
@@ -188,8 +188,29 @@ func writeMetric(w io.Writer, buf *bytes.Buffer, metricsName string, poolCfg *Po
 
 func writeLabels(buf *bytes.Buffer, poolCfg *PoolCfg) {
 	buf.WriteString(`{name="`)
-	buf.WriteString(poolCfg.Name)
+	writeLabelValue(buf, poolCfg.Name)
 	buf.WriteString(`",type="`)
-	buf.WriteString(poolCfg.Type)
+	writeLabelValue(buf, poolCfg.Type)
 	buf.WriteString(`"} `)
+}
+
+func writeLabelValue(buf *bytes.Buffer, s string) {
+	start := 0
+	for i := range len(s) {
+		var esc string
+		switch s[i] {
+		case '\\':
+			esc = `\\`
+		case '"':
+			esc = `\"`
+		case '\n':
+			esc = `\n`
+		default:
+			continue
+		}
+		buf.WriteString(s[start:i])
+		buf.WriteString(esc)
+		start = i + 1
+	}
+	buf.WriteString(s[start:])
 }

@@ -175,7 +175,7 @@ func (b *Booter) parseFlagsAndLoadCfg(opt ...Option) (booterOption, map[string]a
 	opts.CfgPath = b.preParseFlagsAndPrintHelpVersion(opts, additionalCfgs)
 	cfgMap, cfgKeys := b.buildCfgMap(&opts, additionalCfgs, false)
 
-	err := loadCfgFromFile(&opts, cfgMap)
+	err := loadCfgFromFile(&opts, cfgMap, cfgKeys)
 	if err != nil {
 		panic(errs.ErrToStackString(errs.Wrap(err, "load cfg from file failed")))
 	}
@@ -183,7 +183,7 @@ func (b *Booter) parseFlagsAndLoadCfg(opt ...Option) (booterOption, map[string]a
 	flagParser := mustBuildFlagParser(&opts, cfgMap, cfgKeys)
 	loadCfgFromFlagsAndEnv(flagParser)
 
-	err = validateCfg(cfgMap)
+	err = validateCfg(cfgMap, cfgKeys)
 	if err != nil {
 		panic(errs.ErrToStackString(errs.Wrap(err, "validate cfg failed")))
 	}
@@ -414,7 +414,7 @@ func loadCfgFromFlagsAndEnv(flagParser *flags.Parser) {
 
 var readFile = os.ReadFile
 
-func loadCfgFromFile(options *booterOption, cfgMap map[string]any) error {
+func loadCfgFromFile(options *booterOption, cfgMap map[string]any, cfgKeys []string) error {
 	cfgPath := options.CfgPath
 	if cfgPath == "" {
 		return nil
@@ -438,7 +438,8 @@ func loadCfgFromFile(options *booterOption, cfgMap map[string]any) error {
 		node ast.Node
 		yp   *yaml.Path
 	)
-	for name, cfg := range cfgMap {
+	for _, name := range cfgKeys {
+		cfg := cfgMap[name]
 		yp, err = yaml.PathString("$." + name)
 		if err != nil {
 			return errs.Wrapf(err, "invalid cfg name: %s", name)
@@ -460,8 +461,9 @@ func loadCfgFromFile(options *booterOption, cfgMap map[string]any) error {
 	return nil
 }
 
-func validateCfg(cfgMap map[string]any) error {
-	for name, cfg := range cfgMap {
+func validateCfg(cfgMap map[string]any, cfgKeys []string) error {
+	for _, name := range cfgKeys {
+		cfg := cfgMap[name]
 		if !reflects.IsStructPointer(cfg) {
 			continue
 		}

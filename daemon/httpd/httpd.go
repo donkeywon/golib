@@ -50,16 +50,19 @@ func New() boot.Daemon {
 
 func (h *httpd) Init(ctx context.Context) error {
 	h.l = zerolog.Ctx(ctx)
+	if h.s == nil {
+		h.s = h.cfg.buildHTTPServer()
+	}
 	if h.r == nil {
 		h.r = http.NewServeMux()
 	}
 
 	for i := range h.patterns {
-		h.r.Handle(h.patterns[i], h.buildHandlerChain(h.handlers[i]))
+		h.r.Handle(h.patterns[i], h.handlers[i])
 	}
 
 	h.initialized = true
-	h.s.Handler = h.r
+	h.s.Handler = h.buildHandlerChain(h.r)
 	return nil
 }
 
@@ -81,9 +84,15 @@ func (h *httpd) Run(ctx context.Context) error {
 		}
 		return err
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), h.cfg.ShutdownTimeout)
-		defer cancel()
-		return errors.Join(ctx.Err(), h.s.Shutdown(shutdownCtx))
+		shutdownCtx := context.WithoutCancel(ctx)
+		if h.cfg.ShutdownTimeout > 0 {
+			var cancel context.CancelFunc
+			shutdownCtx, cancel = context.WithTimeout(shutdownCtx, h.cfg.ShutdownTimeout)
+			defer cancel()
+		}
+		shutdownErr := h.s.Shutdown(shutdownCtx)
+		serveErr := <-errCh
+		return errors.Join(ctx.Err(), shutdownErr, serveErr)
 	}
 }
 
@@ -91,12 +100,19 @@ func (h *httpd) Use(mf ...func(http.Handler) http.Handler) {
 	if h.initialized {
 		panic(alreadyInitializedMsg)
 	}
-	h.middlewares = append(h.middlewares, mf...)
+	for _, m := range mf {
+		if m != nil {
+			h.middlewares = append(h.middlewares, m)
+		}
+	}
 }
 
 func (h *httpd) Handle(pattern string, handler http.Handler) {
 	if h.initialized {
 		panic(alreadyInitializedMsg)
+	}
+	if handler == nil {
+		panic("http: nil handler")
 	}
 	h.patterns = append(h.patterns, pattern)
 	h.handlers = append(h.handlers, handler)
@@ -105,6 +121,9 @@ func (h *httpd) Handle(pattern string, handler http.Handler) {
 func (h *httpd) HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request)) {
 	if h.initialized {
 		panic(alreadyInitializedMsg)
+	}
+	if handler == nil {
+		panic("http: nil handler")
 	}
 	h.patterns = append(h.patterns, pattern)
 	h.handlers = append(h.handlers, http.HandlerFunc(handler))

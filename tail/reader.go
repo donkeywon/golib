@@ -164,9 +164,7 @@ func (r *Reader) Read(p []byte) (nr int, err error) {
 		}
 
 		if r.pendingErr != nil {
-			err = r.pendingErr
-			r.pendingErr = nil
-			return 0, err
+			return 0, r.pendingErr
 		}
 
 		op, timedOut, err := r.wait()

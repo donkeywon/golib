@@ -1,32 +1,22 @@
 package kvs
 
-import (
-	"sync"
-)
+import "sync"
 
 type Map[K comparable, V any] struct {
-	m    map[K]V
-	mu   sync.RWMutex
-	once sync.Once
-}
-
-func (m *Map[K, V]) init() {
-	m.once.Do(func() {
-		m.m = make(map[K]V)
-	})
+	mu sync.RWMutex
+	m  map[K]V
 }
 
 func (m *Map[K, V]) Store(k K, v V) {
-	m.init()
-
 	m.mu.Lock()
+	if m.m == nil {
+		m.m = make(map[K]V)
+	}
 	m.m[k] = v
 	m.mu.Unlock()
 }
 
 func (m *Map[K, V]) Load(k K) (V, bool) {
-	m.init()
-
 	m.mu.RLock()
 	v, exists := m.m[k]
 	m.mu.RUnlock()
@@ -34,8 +24,6 @@ func (m *Map[K, V]) Load(k K) (V, bool) {
 }
 
 func (m *Map[K, V]) LoadOrStore(k K, v V) (V, bool) {
-	m.init()
-
 	m.mu.RLock()
 	vv, exists := m.m[k]
 	m.mu.RUnlock()
@@ -44,20 +32,20 @@ func (m *Map[K, V]) LoadOrStore(k K, v V) (V, bool) {
 	}
 
 	m.mu.Lock()
+	if m.m == nil {
+		m.m = make(map[K]V)
+	}
 	vv, exists = m.m[k]
 	if exists {
 		m.mu.Unlock()
 		return vv, true
 	}
 	m.m[k] = v
-
 	m.mu.Unlock()
 	return v, false
 }
 
 func (m *Map[K, V]) LoadAndDelete(k K) (V, bool) {
-	m.init()
-
 	m.mu.Lock()
 	v, exists := m.m[k]
 	if !exists {
@@ -66,37 +54,35 @@ func (m *Map[K, V]) LoadAndDelete(k K) (V, bool) {
 		return zero, false
 	}
 	delete(m.m, k)
-
 	m.mu.Unlock()
 	return v, true
 }
 
 func (m *Map[K, V]) Delete(k K) {
-	m.init()
-
 	m.mu.Lock()
 	delete(m.m, k)
 	m.mu.Unlock()
 }
 
 func (m *Map[K, V]) Range(f func(k K, v V) bool) {
-	m.init()
+	type entry struct {
+		k K
+		v V
+	}
 
 	m.mu.RLock()
-	keys := make([]K, 0, len(m.m))
-	for k := range m.m {
-		keys = append(keys, k)
+	if len(m.m) == 0 {
+		m.mu.RUnlock()
+		return
+	}
+	entries := make([]entry, 0, len(m.m))
+	for k, v := range m.m {
+		entries = append(entries, entry{k: k, v: v})
 	}
 	m.mu.RUnlock()
 
-	for _, k := range keys {
-		m.mu.RLock()
-		v, exists := m.m[k]
-		m.mu.RUnlock()
-		if !exists {
-			continue
-		}
-		if !f(k, v) {
+	for i := range entries {
+		if !f(entries[i].k, entries[i].v) {
 			break
 		}
 	}

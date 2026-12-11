@@ -577,6 +577,7 @@ func TestLoadCfgFromFile(t *testing.T) {
 		name     string
 		cfgPath  func(t *testing.T) string
 		cfgMap   map[string]any
+		cfgKeys  []string
 		readErr  bool
 		wantErr  string
 		wantName string
@@ -586,17 +587,20 @@ func TestLoadCfgFromFile(t *testing.T) {
 			name:    "empty path",
 			cfgPath: func(*testing.T) string { return "" },
 			cfgMap:  map[string]any{"t": &loadCfg{}},
+			cfgKeys: []string{"t"},
 		},
 		{
 			name:    "file not exists",
 			cfgPath: func(t *testing.T) string { return filepath.Join(t.TempDir(), "nope.yaml") },
 			cfgMap:  map[string]any{"t": &loadCfg{}},
+			cfgKeys: []string{"t"},
 			wantErr: "cfg file not exists",
 		},
 		{
 			name:    "read error",
 			cfgPath: func(t *testing.T) string { return writeCfgFile(t, "t: {}") },
 			cfgMap:  map[string]any{"t": &loadCfg{}},
+			cfgKeys: []string{"t"},
 			readErr: true,
 			wantErr: "read cfg file failed",
 		},
@@ -604,35 +608,41 @@ func TestLoadCfgFromFile(t *testing.T) {
 			name:    "parse error",
 			cfgPath: func(t *testing.T) string { return writeCfgFile(t, "t: [") },
 			cfgMap:  map[string]any{"t": &loadCfg{}},
+			cfgKeys: []string{"t"},
 			wantErr: "parse cfg file failed",
 		},
 		{
 			name:    "invalid cfg name",
 			cfgPath: func(t *testing.T) string { return writeCfgFile(t, "t: 1") },
 			cfgMap:  map[string]any{"": &loadCfg{}},
+			cfgKeys: []string{""},
 			wantErr: "invalid cfg name",
 		},
 		{
 			name:    "find cfg in yaml failed",
 			cfgPath: func(t *testing.T) string { return writeCfgFile(t, "x: scalar\n") },
 			cfgMap:  map[string]any{"x.y": &loadCfg{}},
+			cfgKeys: []string{"x.y"},
 			wantErr: "find cfg name in yaml failed",
 		},
 		{
 			name:    "cfg absent from file is skipped",
 			cfgPath: func(t *testing.T) string { return writeCfgFile(t, "other: 1\n") },
 			cfgMap:  map[string]any{"t": &loadCfg{}},
+			cfgKeys: []string{"t"},
 		},
 		{
 			name:    "unmarshal error",
 			cfgPath: func(t *testing.T) string { return writeCfgFile(t, "t:\n  name: [1, 2]\n") },
 			cfgMap:  map[string]any{"t": &loadCfg{}},
+			cfgKeys: []string{"t"},
 			wantErr: "unmarshal cfg failed",
 		},
 		{
 			name:     "success fills values",
 			cfgPath:  func(t *testing.T) string { return writeCfgFile(t, "t:\n  name: hello\n  num: 42\n") },
 			cfgMap:   map[string]any{"t": &loadCfg{}},
+			cfgKeys:  []string{"t"},
 			wantName: "hello",
 			wantNum:  42,
 		},
@@ -649,7 +659,7 @@ func TestLoadCfgFromFile(t *testing.T) {
 			opts := createOptions()
 			opts.CfgPath = tc.cfgPath(t)
 
-			err := loadCfgFromFile(&opts, tc.cfgMap)
+			err := loadCfgFromFile(&opts, tc.cfgMap, tc.cfgKeys)
 			if tc.wantErr != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tc.wantErr)
@@ -670,17 +680,19 @@ func TestValidateCfg(t *testing.T) {
 	tests := []struct {
 		name    string
 		cfgMap  map[string]any
+		cfgKeys []string
 		wantErr bool
 	}{
-		{"nil map", nil, false},
-		{"non struct pointer skipped", map[string]any{"a": 42}, false},
-		{"valid", map[string]any{"a": &testDaemonCfg{Name: "x"}}, false},
-		{"invalid required field", map[string]any{"a": &testDaemonCfg{}}, true},
+		{"nil map", nil, nil, false},
+		{"non struct pointer skipped", map[string]any{"a": 42}, []string{"a"}, false},
+		{"valid", map[string]any{"a": &testDaemonCfg{Name: "x"}}, []string{"a"}, false},
+		{"invalid required field", map[string]any{"a": &testDaemonCfg{}}, []string{"a"}, true},
+		{"key missing from map", map[string]any{}, []string{"ghost"}, false},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateCfg(tc.cfgMap)
+			err := validateCfg(tc.cfgMap, tc.cfgKeys)
 			if tc.wantErr {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), "invalid cfg")

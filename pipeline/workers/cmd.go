@@ -69,6 +69,8 @@ func (c *Cmd) WithAbortDelay(d time.Duration) *Cmd {
 	return c
 }
 
+var isSignaled = cmds.IsSignaled
+
 func (c *Cmd) SupportZeroCopy() bool {
 	return true
 }
@@ -113,7 +115,7 @@ func (c *Cmd) Run(ctx context.Context, r io.Reader, w io.Writer) error {
 		return nil
 	}
 
-	isSignaled, isCoreDump, sig := cmds.IsSignaled(err)
+	isSignaled, isCoreDump, sig := isSignaled(err)
 	var (
 		ev  *zerolog.Event
 		msg string
