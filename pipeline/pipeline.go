@@ -133,6 +133,10 @@ func runStage(runCtx context.Context, cancel context.CancelFunc, idx int, w Work
 	)
 	doAbort := func() {
 		mu.Lock()
+		if finished || aborted {
+			mu.Unlock()
+			return
+		}
 		aborted = true
 		mu.Unlock()
 		in.abortAsync()

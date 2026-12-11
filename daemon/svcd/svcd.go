@@ -129,12 +129,6 @@ func (s *Svcd) AdditionalCfgs() []boot.AdditionalCfg {
 	return slices.Clone(cfgs)
 }
 
-func (s *Svcd) WithRegistry(reg *Registry) *Svcd {
-	s.reg = reg
-	s.cfgSetters, s.cachedCfgs, s.cachedVer = nil, nil, 0
-	return s
-}
-
 func (s *Svcd) Init(ctx context.Context) error {
 	l := zerolog.Ctx(ctx)
 	s.svcMap = make(map[string]Svc, len(s.reg.fqns))

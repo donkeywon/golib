@@ -124,8 +124,8 @@ func (b *Booter) Boot(ctx context.Context, opt ...Option) error {
 			l.Info().Str("signal", signal.String()).Err(err).Msg("signaled")
 			return nil
 		}
-		l.Error().Err(err).Msg("create daemons failed")
-		return errs.Wrapf(err, "create daemons failed")
+		l.Error().Err(err).Msg("configure daemons failed")
+		return errs.Wrapf(err, "configure daemons failed")
 	}
 	if err := b.initDaemons(ctx, &l); err != nil {
 		if signaled, signal := isSignaled(ctx); signaled {

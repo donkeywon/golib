@@ -39,6 +39,11 @@ func New() boot.Daemon {
 }
 
 func (d *dbp) Init(ctx context.Context) error {
+	if d.cfg.EnableExportMetrics {
+		d.metricsd = boot.FromCtx(ctx).Get[metricsd.Metricsd](metricsd.DaemonTypeMetricsd)
+		d.metricsd.Metrics().RegisterMetricsWriter(d.writeMetrics)
+	}
+
 	err := d.checkDup()
 	if err != nil {
 		return err
@@ -63,10 +68,6 @@ func (d *dbp) Init(ctx context.Context) error {
 			d.closeAll()
 			return errs.Wrapf(err, "wait db ready timed out, name: %s, type: %s", dbCfg.Name, dbCfg.Type)
 		}
-	}
-	if d.cfg.EnableExportMetrics {
-		d.metricsd = boot.FromCtx(ctx).Get[metricsd.Metricsd](metricsd.DaemonTypeMetricsd)
-		d.metricsd.Metrics().RegisterMetricsWriter(d.writeMetrics)
 	}
 	return nil
 }

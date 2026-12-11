@@ -45,9 +45,7 @@ func (failingDaemon) Run(context.Context) error { return errors.New("boom") }
 
 func newTestSvcd(t *testing.T, r *Registry) *Svcd {
 	t.Helper()
-	s, ok := New().(*Svcd)
-	require.True(t, ok)
-	return s.WithRegistry(r)
+	return NewWithRegistry(r)
 }
 
 // ── Registry ───────────────────────────────────────────────────────────────
@@ -237,24 +235,6 @@ func TestAdditionalCfgs(t *testing.T) {
 
 		assert.Len(t, s.AdditionalCfgs(), 1)
 	})
-}
-
-func TestWithRegistry(t *testing.T) {
-	s, ok := New().(*Svcd)
-	require.True(t, ok)
-	assert.Same(t, defaultRegistry, s.reg)
-
-	r := NewRegistry()
-	r.Reg[testCfg]("ns", "m", "n", func() Svc { return &testSvc{} }, func() testCfg { return testCfg{} })
-	_ = s.AdditionalCfgs() // 先填上缓存
-
-	s.WithRegistry(r)
-	assert.Same(t, r, s.reg)
-	assert.Nil(t, s.cfgSetters, "换 registry 必须清缓存")
-	assert.Nil(t, s.cachedCfgs)
-	assert.Zero(t, s.cachedVer)
-
-	assert.Len(t, s.AdditionalCfgs(), 1)
 }
 
 // ── Init ───────────────────────────────────────────────────────────────────

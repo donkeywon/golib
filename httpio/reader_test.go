@@ -147,6 +147,15 @@ type failOnReadBody struct{ err error }
 func (f failOnReadBody) Read([]byte) (int, error) { return 0, f.err }
 func (f failOnReadBody) Close() error             { return nil }
 
+// trackingBody records whether Close was called.
+type trackingBody struct {
+	r      *bytes.Reader
+	closed bool
+}
+
+func (b *trackingBody) Read(p []byte) (int, error) { return b.r.Read(p) }
+func (b *trackingBody) Close() error               { b.closed = true; return nil }
+
 // ── options ──
 
 func TestOptions(t *testing.T) {
@@ -438,6 +447,33 @@ func TestRead_ExhaustedNoRange(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "0123", string(p[:n]))
 
+	n, err = r.Read(p)
+	require.Zero(t, n)
+	require.ErrorIs(t, err, io.EOF)
+}
+
+// TestRead_NoRangeLimitExhaustedWithOpenBody covers the defensive close of
+// readNoRange when the limit is already consumed but the body is still open
+// (state-injection, the public flow closes the body at the exact-limit read).
+func TestRead_NoRangeLimitExhaustedWithOpenBody(t *testing.T) {
+	s := newTestServer(t, serverConfig{content: blob}) // no Accept-Ranges → no-range path
+
+	r := s.reader(t, Limit(4))
+	require.NoError(t, r.initOnce())
+
+	body := &trackingBody{r: bytes.NewReader(blob)}
+	r.mu.Lock()
+	r.respBody = body
+	atomic.StoreInt64(&r.offset, 4) // 已消费到 limit 末尾
+	r.mu.Unlock()
+
+	p := make([]byte, 4)
+	n, err := r.Read(p)
+	require.Zero(t, n)
+	require.ErrorIs(t, err, io.EOF)
+	require.True(t, body.closed, "越界返回前必须关闭仍打开的 body")
+
+	// EOF 粘性: 后续 Read 直接返回
 	n, err = r.Read(p)
 	require.Zero(t, n)
 	require.ErrorIs(t, err, io.EOF)

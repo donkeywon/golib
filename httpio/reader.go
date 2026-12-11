@@ -165,28 +165,37 @@ func (r *Reader) readNoRange(p []byte) (n int, err error) {
 		return 0, ErrRangeUnsupported
 	}
 
-	if r.respBody == nil {
-		var err error
-		r.respBody, err = r.retryGetNoRange()
-		if err != nil {
-			return 0, err
-		}
-	}
-
 	var remain int64
 	if r.opt.limit > 0 {
 		if remain = r.endAtomic.Load() - r.Offset(); remain <= 0 {
+			if r.respBody != nil {
+				_ = r.respBody.Close()
+				r.respBody = nil
+			}
+			r.noRangeErr = io.EOF
 			return 0, io.EOF
 		}
 		p = p[:min(int64(len(p)), remain)]
 	}
 
+	if r.respBody == nil {
+		var getErr error
+		r.respBody, getErr = r.retryGetNoRange()
+		if getErr != nil {
+			return 0, getErr
+		}
+	}
+
 	n, err = r.respBody.Read(p)
-	atomic.AddInt64(&r.offset, int64(n))
-	if err != nil && err != io.EOF {
-		r.respBody.Close()
+	newOffset := atomic.AddInt64(&r.offset, int64(n))
+	if err != nil {
+		_ = r.respBody.Close()
 		r.respBody = nil
 		r.noRangeErr = err
+	} else if r.opt.limit > 0 && newOffset >= r.endAtomic.Load() {
+		_ = r.respBody.Close()
+		r.respBody = nil
+		r.noRangeErr = io.EOF
 	}
 	return n, err
 }

@@ -1585,7 +1585,7 @@ func TestBoot(t *testing.T) {
 
 		err := b.Boot(t.Context(), nopLoggerOpt())
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "create daemons failed")
+		assert.Contains(t, err.Error(), "configure daemons failed")
 	})
 
 	t.Run("signaled between init and run returns nil", func(t *testing.T) {
