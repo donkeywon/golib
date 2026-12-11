@@ -27,9 +27,31 @@ var (
 	ErrNotReady      = errors.New("not ready")
 )
 
+var _ Raftd = (*raftd)(nil)
+
+type Raftd interface {
+	boot.Daemon
+	Raft() *raft.Raft
+	SetFSM(raft.FSM)
+	FSM() raft.FSM
+	HasLeader() bool
+	Self() string
+	Nodes() ([]raft.Server, []string, []string, error)
+	AddNode(node Node, timeout time.Duration) error
+	DelNode(node Node, timeout time.Duration) error
+	Node(id string) (raft.Server, error)
+	TransferLeadershipTo(node Node) error
+	ApplyLog(p []byte) (any, error)
+	Snapshot() error
+	OnFailedHeartbeat(f func(context.Context, string, time.Time))
+	OnResumedHeartbeat(f func(context.Context, string))
+	OnNodeRemoved(f func(context.Context, string, string))
+	OnNodeAdded(f func(context.Context, string, string))
+}
+
 const DaemonTypeRaftd boot.DaemonType = "raftd"
 
-type Raftd struct {
+type raftd struct {
 	cfg Cfg
 
 	l *zerolog.Logger
@@ -49,7 +71,7 @@ type Raftd struct {
 }
 
 func New() boot.Daemon {
-	return &Raftd{
+	return &raftd{
 		obCh: make(chan raft.Observation, 1024),
 	}
 }
@@ -58,7 +80,7 @@ type initializer interface {
 	Init(context.Context) error
 }
 
-func (r *Raftd) Init(ctx context.Context) error {
+func (r *raftd) Init(ctx context.Context) error {
 	var err error
 
 	err = v.StructCtx(ctx, &r.cfg)
@@ -122,7 +144,7 @@ func (r *Raftd) Init(ctx context.Context) error {
 	return r.waitLeader(ctx)
 }
 
-func (r *Raftd) waitLeader(ctx context.Context) error {
+func (r *raftd) waitLeader(ctx context.Context) error {
 	t := time.NewTimer(0)
 	defer t.Stop()
 	for {
@@ -142,7 +164,7 @@ func (r *Raftd) waitLeader(ctx context.Context) error {
 	}
 }
 
-func (r *Raftd) Run(ctx context.Context) error {
+func (r *raftd) Run(ctx context.Context) error {
 	r.ob = raft.NewObserver(r.obCh, false, nil)
 	r.r.RegisterObserver(r.ob)
 
@@ -167,15 +189,15 @@ func (r *Raftd) Run(ctx context.Context) error {
 	return errors.Join(allErr...)
 }
 
-func (r *Raftd) SetCfg(cfg Cfg) {
+func (r *raftd) SetCfg(cfg Cfg) {
 	r.cfg = cfg
 }
 
-func (r *Raftd) SetFSM(fsm raft.FSM) {
+func (r *raftd) SetFSM(fsm raft.FSM) {
 	r.fsm = fsm
 }
 
-func (r *Raftd) HasLeader() bool {
+func (r *raftd) HasLeader() bool {
 	if r.r == nil {
 		return false
 	}
@@ -183,19 +205,19 @@ func (r *Raftd) HasLeader() bool {
 	return string(leaderID) != ""
 }
 
-func (r *Raftd) Self() string {
+func (r *raftd) Self() string {
 	return r.cfg.NodeID
 }
 
-func (r *Raftd) Raft() *raft.Raft {
+func (r *raftd) Raft() *raft.Raft {
 	return r.r
 }
 
-func (r *Raftd) FSM() raft.FSM {
+func (r *raftd) FSM() raft.FSM {
 	return r.fsm
 }
 
-func (r *Raftd) Nodes() ([]raft.Server, []string, []string, error) {
+func (r *raftd) Nodes() ([]raft.Server, []string, []string, error) {
 	if r.r == nil {
 		return nil, nil, nil, ErrNotReady
 	}
@@ -217,7 +239,7 @@ func (r *Raftd) Nodes() ([]raft.Server, []string, []string, error) {
 	return c.Servers, ids, addrs, nil
 }
 
-func (r *Raftd) Node(id string) (raft.Server, error) {
+func (r *raftd) Node(id string) (raft.Server, error) {
 	nodes, _, _, err := r.Nodes()
 	if err != nil {
 		return raft.Server{}, errs.Wrap(err, "get nodes failed")
@@ -230,23 +252,23 @@ func (r *Raftd) Node(id string) (raft.Server, error) {
 	return raft.Server{}, ErrNodeNotExists
 }
 
-func (r *Raftd) OnFailedHeartbeat(f func(context.Context, string, time.Time)) {
+func (r *raftd) OnFailedHeartbeat(f func(context.Context, string, time.Time)) {
 	r.onFailedHeartbeat = append(r.onFailedHeartbeat, f)
 }
 
-func (r *Raftd) OnResumedHeartbeat(f func(context.Context, string)) {
+func (r *raftd) OnResumedHeartbeat(f func(context.Context, string)) {
 	r.onResumedHeartbeat = append(r.onResumedHeartbeat, f)
 }
 
-func (r *Raftd) OnNodeRemoved(f func(context.Context, string, string)) {
+func (r *raftd) OnNodeRemoved(f func(context.Context, string, string)) {
 	r.onNodeRemoved = append(r.onNodeRemoved, f)
 }
 
-func (r *Raftd) OnNodeAdded(f func(context.Context, string, string)) {
+func (r *raftd) OnNodeAdded(f func(context.Context, string, string)) {
 	r.onNodeAdded = append(r.onNodeAdded, f)
 }
 
-func (r *Raftd) AddNode(node Node, timeout time.Duration) error {
+func (r *raftd) AddNode(node Node, timeout time.Duration) error {
 	err := v.Struct(&node)
 	if err != nil {
 		return errs.Wrap(err, "invalid node")
@@ -268,7 +290,7 @@ func (r *Raftd) AddNode(node Node, timeout time.Duration) error {
 	return nil
 }
 
-func (r *Raftd) DelNode(node Node, timeout time.Duration) error {
+func (r *raftd) DelNode(node Node, timeout time.Duration) error {
 	err := v.Struct(&node)
 	if err != nil {
 		return errs.Wrap(err, "invalid node")
@@ -286,7 +308,7 @@ func (r *Raftd) DelNode(node Node, timeout time.Duration) error {
 	return nil
 }
 
-func (r *Raftd) checkNodeExists(node Node) error {
+func (r *raftd) checkNodeExists(node Node) error {
 	nodes, _, _, err := r.Nodes()
 	if err != nil {
 		return errs.Wrap(err, "get nodes failed")
@@ -303,7 +325,7 @@ func (r *Raftd) checkNodeExists(node Node) error {
 	return ErrNodeNotExists
 }
 
-func (r *Raftd) TransferLeadershipTo(node Node) error {
+func (r *raftd) TransferLeadershipTo(node Node) error {
 	err := v.Struct(&node)
 	if err != nil {
 		return errs.Wrap(err, "invalid node")
@@ -322,7 +344,7 @@ func (r *Raftd) TransferLeadershipTo(node Node) error {
 	return nil
 }
 
-func (r *Raftd) ApplyLog(p []byte) (any, error) {
+func (r *raftd) ApplyLog(p []byte) (any, error) {
 	if r.r == nil {
 		return nil, ErrNotReady
 	}
@@ -346,7 +368,7 @@ func (r *Raftd) ApplyLog(p []byte) (any, error) {
 	return resp, nil
 }
 
-func (r *Raftd) Snapshot() error {
+func (r *raftd) Snapshot() error {
 	if r.r == nil {
 		return ErrNotReady
 	}
@@ -359,7 +381,7 @@ func (r *Raftd) Snapshot() error {
 	return nil
 }
 
-func (r *Raftd) buildLogger() io.Writer {
+func (r *raftd) buildLogger() io.Writer {
 	if strings.ToLower(r.cfg.LogFilepath) == "stdout" {
 		return os.Stdout
 	}
@@ -376,7 +398,7 @@ func (r *Raftd) buildLogger() io.Writer {
 	}
 }
 
-func (r *Raftd) observe(ctx context.Context) {
+func (r *raftd) observe(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -494,6 +516,10 @@ func newRaft(cfg *Cfg, fsm raft.FSM, logger io.Writer) (r *raft.Raft, closers []
 	rcfg.NoSnapshotRestoreOnStart = cfg.NoSnapshotRestoreOnStart
 	rcfg.LogOutput = logger
 	rcfg.LogLevel = cfg.LogLevel
+	if cfg.ApplyLogBatchSize > 0 {
+		rcfg.BatchApplyCh = true
+		rcfg.MaxAppendEntries = cfg.ApplyLogBatchSize
+	}
 
 	var (
 		ls     raft.LogStore
