@@ -12,6 +12,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// pipeReaderT / pipeWriterT 创建 os.Pipe 的一端并注册 cleanup, 避免表驱动
+// 字面量里丢弃另一端导致 fd 泄漏。
+func pipeReaderT(t *testing.T) io.Reader {
+	t.Helper()
+	pr, pw, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pr.Close() })
+	t.Cleanup(func() { _ = pw.Close() })
+	return pr
+}
+
+func pipeWriterT(t *testing.T) io.Writer {
+	t.Helper()
+	pr, pw, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pr.Close() })
+	t.Cleanup(func() { _ = pw.Close() })
+	return pw
+}
+
 func TestNewReaderChain(t *testing.T) {
 	var typedNil *os.File
 
@@ -29,18 +49,18 @@ func TestNewReaderChain(t *testing.T) {
 		{name: "plain raw", raw: strings.NewReader("data"), wantTop: "data"},
 		{
 			name:     "os file zero copy skips abort",
-			raw:      func() io.Reader { pr, _, _ := os.Pipe(); return pr }(),
+			raw:      pipeReaderT(t),
 			zeroCopy: true,
 			wantSkip: true,
 		},
 		{
 			name:     "os file non zero copy",
-			raw:      func() io.Reader { pr, _, _ := os.Pipe(); return pr }(),
+			raw:      pipeReaderT(t),
 			zeroCopy: false,
 		},
 		{
 			name:     "wrapper layer present disables skip",
-			raw:      func() io.Reader { pr, _, _ := os.Pipe(); return pr }(),
+			raw:      pipeReaderT(t),
 			wrappers: []ReaderWrapFunc{BufRead(512)},
 			zeroCopy: true,
 			wantTop:  "bufio",
@@ -90,13 +110,13 @@ func TestNewWriterChain(t *testing.T) {
 		{name: "typed nil raw", raw: typedNil, wantNil: true},
 		{
 			name:     "os file zero copy skips abort",
-			raw:      func() io.Writer { _, pw, _ := os.Pipe(); return pw }(),
+			raw:      pipeWriterT(t),
 			zeroCopy: true,
 			wantSkip: true,
 		},
 		{
 			name:     "wrapper layer present disables skip",
-			raw:      func() io.Writer { _, pw, _ := os.Pipe(); return pw }(),
+			raw:      pipeWriterT(t),
 			wrappers: []WriterWrapFunc{BufWrite(512)},
 			zeroCopy: true,
 		},
@@ -322,17 +342,6 @@ func TestCloseWriter(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("pipe writer graceful close error", func(t *testing.T) {
-		old := closePipeWriterGraceful
-		closePipeWriterGraceful = func(*io.PipeWriter) error { return errBoom }
-		defer func() { closePipeWriterGraceful = old }()
-
-		_, pw := io.Pipe()
-		err := closeWriter(pw, false)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "close writer failed")
-	})
 }
 
 func TestCloseReader(t *testing.T) {

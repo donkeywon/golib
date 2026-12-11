@@ -147,15 +147,6 @@ type failOnReadBody struct{ err error }
 func (f failOnReadBody) Read([]byte) (int, error) { return 0, f.err }
 func (f failOnReadBody) Close() error             { return nil }
 
-// trackingBody records whether Close was called.
-type trackingBody struct {
-	r      *bytes.Reader
-	closed bool
-}
-
-func (b *trackingBody) Read(p []byte) (int, error) { return b.r.Read(p) }
-func (b *trackingBody) Close() error               { b.closed = true; return nil }
-
 // ── options ──
 
 func TestOptions(t *testing.T) {
@@ -250,9 +241,8 @@ func TestOptions(t *testing.T) {
 
 func TestNewReader(t *testing.T) {
 	tests := []struct {
-		name  string
-		run   func(t *testing.T)
-		setup func() []Option
+		name string
+		run  func(t *testing.T)
 	}{
 		{
 			name: "nil context panics",
@@ -276,8 +266,7 @@ func TestNewReader(t *testing.T) {
 			},
 		},
 		{
-			name:  "response header timeout applied to default transport",
-			setup: func() []Option { return []Option{WithResponseHeaderTimeout(time.Minute)} },
+			name: "response header timeout applied to default transport",
 			run: func(t *testing.T) {
 				r := NewReader(context.Background(), "http://example.com", WithResponseHeaderTimeout(time.Minute))
 				tr, ok := r.c.Transport.(*http.Transport)
@@ -300,70 +289,59 @@ func TestRead(t *testing.T) {
 		cfg   serverConfig
 		opts  []Option
 		ctx   func() (context.Context, context.CancelFunc)
-		p     []byte
 		want  string
 		errIs error
 		errTx string
-		calls int
 	}{
 		{
 			name: "range full content",
 			cfg:  serverConfig{content: blob, etag: "v1", supportRange: true},
-			p:    make([]byte, 10),
 			want: string(blob),
 		},
 		{
 			name: "range with offset",
 			cfg:  serverConfig{content: blob, supportRange: true},
 			opts: []Option{Offset(5)},
-			p:    make([]byte, 5),
 			want: "56789",
 		},
 		{
 			name: "range with limit",
 			cfg:  serverConfig{content: blob, supportRange: true},
 			opts: []Option{Limit(4)},
-			p:    make([]byte, 10),
 			want: "0123",
 		},
 		{
 			name: "range with offset and limit",
 			cfg:  serverConfig{content: blob, supportRange: true},
 			opts: []Option{Offset(2), Limit(3)},
-			p:    make([]byte, 10),
 			want: "234",
 		},
 		{
 			name: "limit beyond eof is clamped",
 			cfg:  serverConfig{content: blob, supportRange: true},
 			opts: []Option{Limit(100)},
-			p:    make([]byte, 100),
 			want: string(blob),
 		},
 		{
 			name: "no range fallback",
 			cfg:  serverConfig{content: blob},
-			p:    make([]byte, 10),
 			want: string(blob),
 		},
 		{
 			name:  "no range with offset is rejected",
 			cfg:   serverConfig{content: blob},
 			opts:  []Option{Offset(2)},
-			p:     make([]byte, 3),
 			errIs: ErrRangeUnsupported,
 		},
 		{
 			name: "no range with limit truncates",
 			cfg:  serverConfig{content: blob},
 			opts: []Option{Limit(4)},
-			p:    make([]byte, 10),
 			want: "0123",
 		},
 		{
 			name: "empty object",
 			cfg:  serverConfig{content: nil, supportRange: true},
-			p:    make([]byte, 4),
 			want: "",
 		},
 		{
@@ -374,35 +352,30 @@ func TestRead(t *testing.T) {
 				cancel()
 				return ctx, cancel
 			},
-			p:     make([]byte, 4),
 			errIs: context.Canceled,
 		},
 		{
 			name:  "head failure",
 			cfg:   serverConfig{content: blob, supportRange: true, failHead: 5},
 			opts:  []Option{Retry(2)},
-			p:     make([]byte, 4),
 			errTx: "head failed",
 		},
 		{
 			name:  "no range get failure",
 			cfg:   serverConfig{content: blob, failGet: 5},
 			opts:  []Option{Retry(2)},
-			p:     make([]byte, 4),
 			errTx: "unexpected response status code",
 		},
 		{
 			name:  "server ignores range for offset",
 			cfg:   serverConfig{content: blob, ignoreRange: true},
 			opts:  []Option{Offset(5)},
-			p:     make([]byte, 5),
 			errTx: "unexpected response status code",
 		},
 		{
 			name:  "range with wrong start",
 			cfg:   serverConfig{content: blob, supportRange: true, wrongStart: true},
 			opts:  []Option{Offset(5)},
-			p:     make([]byte, 5),
 			errIs: ErrUnexpectedRange,
 		},
 	}
@@ -452,57 +425,63 @@ func TestRead_ExhaustedNoRange(t *testing.T) {
 	require.ErrorIs(t, err, io.EOF)
 }
 
-// TestRead_NoRangeLimitExhaustedWithOpenBody covers the defensive close of
-// readNoRange when the limit is already consumed but the body is still open
-// (state-injection, the public flow closes the body at the exact-limit read).
-func TestRead_NoRangeLimitExhaustedWithOpenBody(t *testing.T) {
-	s := newTestServer(t, serverConfig{content: blob}) // no Accept-Ranges → no-range path
+// TestRead_NoRangeLimitExhaustedWithOpenBody 已被移除: 该分支 (limit 已耗尽且
+// body 仍打开) 在公开流程中不可达, 注入私有状态的测试属于假现场。
 
-	r := s.reader(t, Limit(4))
-	require.NoError(t, r.initOnce())
-
-	body := &trackingBody{r: bytes.NewReader(blob)}
-	r.mu.Lock()
-	r.respBody = body
-	atomic.StoreInt64(&r.offset, 4) // 已消费到 limit 末尾
-	r.mu.Unlock()
-
-	p := make([]byte, 4)
-	n, err := r.Read(p)
-	require.Zero(t, n)
-	require.ErrorIs(t, err, io.EOF)
-	require.True(t, body.closed, "越界返回前必须关闭仍打开的 body")
-
-	// EOF 粘性: 后续 Read 直接返回
-	n, err = r.Read(p)
-	require.Zero(t, n)
-	require.ErrorIs(t, err, io.EOF)
-}
-
-// TestRead_NoRangeBodyErrorSticky ensures a body error is reported once and kept.
+// TestRead_NoRangeBodyErrorSticky drives the no-range body failure with a real
+// truncated connection instead of state injection: Content-Length is declared
+// but the server closes after a few bytes.
 func TestRead_NoRangeBodyErrorSticky(t *testing.T) {
-	bodyErr := errors.New("body broken")
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Length", "10")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(blob)
-	}))
-	defer srv.Close()
+	srv := newTruncatingServer(t, "200 OK", false, blob[:4])
 
 	r := NewReader(context.Background(), srv.URL, WithClient(srv.Client()))
+	defer func() { _ = r.Close() }()
 	require.NoError(t, r.initOnce())
 	require.False(t, r.supportRange)
 
-	r.mu.Lock()
-	r.respBody = failOnReadBody{err: bodyErr}
-	r.mu.Unlock()
+	p := make([]byte, 4)
+	n, err := r.Read(p)
+	require.NoError(t, err)
+	require.Equal(t, blob[:4], p[:n])
 
-	_, err := r.Read(make([]byte, 4))
-	require.ErrorIs(t, err, bodyErr)
+	_, err = r.Read(make([]byte, 4))
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 
 	// the error is sticky
 	_, err = r.Read(make([]byte, 4))
-	require.ErrorIs(t, err, bodyErr)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
+// newTruncatingServer declares Content-Length 10 but sends only prefix bytes
+// before closing the connection, producing io.ErrUnexpectedEOF on the client.
+func newTruncatingServer(t *testing.T, status string, supportRange bool, prefix []byte) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			if supportRange {
+				w.Header().Set("Accept-Ranges", "bytes")
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(blob)))
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijack support", http.StatusInternalServerError)
+			return
+		}
+		conn, buf, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = fmt.Fprintf(buf, "HTTP/1.1 %s\r\nContent-Length: %d\r\n\r\n", status, len(blob))
+		_, _ = buf.Write(prefix)
+		_ = buf.Flush()
+	}))
+	t.Cleanup(srv.Close)
+	return srv
 }
 
 // ── ReadAt ──
@@ -512,7 +491,6 @@ func TestReadAt(t *testing.T) {
 		name   string
 		cfg    serverConfig
 		opts   []Option
-		ctxOK  bool
 		offset int64
 		size   int
 		want   string
@@ -1075,7 +1053,6 @@ func TestRetry(t *testing.T) {
 		name  string
 		cfg   serverConfig
 		opts  []Option
-		read  bool
 		want  string
 		errTx string
 	}{
@@ -1083,21 +1060,18 @@ func TestRetry(t *testing.T) {
 			name: "head retried",
 			cfg:  serverConfig{content: blob, supportRange: true, failHead: 1},
 			opts: []Option{Retry(3)},
-			read: true,
 			want: string(blob),
 		},
 		{
 			name: "get retried",
 			cfg:  serverConfig{content: blob, supportRange: true, failGet: 1},
 			opts: []Option{Retry(3)},
-			read: true,
 			want: string(blob),
 		},
 		{
 			name:  "get exhausted",
 			cfg:   serverConfig{content: blob, supportRange: true, failGet: 5},
 			opts:  []Option{Retry(2)},
-			read:  true,
 			errTx: "unexpected response status code",
 		},
 	}
@@ -1221,18 +1195,15 @@ func TestRead_EmptyBuffer(t *testing.T) {
 
 // TestRead_RangeBodyError covers the body read failure of the range path.
 func TestRead_RangeBodyError(t *testing.T) {
-	bodyErr := errors.New("body broken")
-	s := newTestServer(t, serverConfig{content: blob, supportRange: true})
-	r := s.reader(t)
+	srv := newTruncatingServer(t, "206 Partial Content", true, blob[:4])
+	r := NewReader(context.Background(), srv.URL, WithClient(srv.Client()))
 	defer func() { _ = r.Close() }()
 	require.NoError(t, r.initOnce())
+	require.True(t, r.supportRange)
 
-	r.mu.Lock()
-	r.respBody = failOnReadBody{err: bodyErr}
-	r.mu.Unlock()
-
-	_, err := r.Read(make([]byte, 4))
-	require.ErrorIs(t, err, bodyErr)
+	// 读 8 字节而服务端只发 4 字节即断: ReadFill 中途撞 EOF, 真实触发读体错误
+	_, err := r.Read(make([]byte, 8))
+	require.Error(t, err)
 
 	r.mu.Lock()
 	require.Nil(t, r.respBody, "the failed body must be released and reset")

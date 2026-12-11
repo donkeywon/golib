@@ -706,7 +706,10 @@ func TestErrToStackDepthGuard(t *testing.T) {
 	}
 
 	out := ErrToStackString(err)
-	require.Contains(t, out, "deep")
+	require.Contains(t, out, "l4: l3: l2: l1: l0: deep", "深度保护截断点必须存在")
+	require.Contains(t, out, "cause: l5")
+	require.NotContains(t, out, "cause: l4\n", "截断后不得继续深入内层")
+	require.NotContains(t, out, "cause: l0\n")
 }
 
 func TestErrToStackIntoWriter(t *testing.T) {
@@ -874,6 +877,10 @@ func TestBufferPool(t *testing.T) {
 		require.Greater(t, b.Cap(), maxPoolBufCap)
 
 		b.free() // must not panic and must drop the buffer
+
+		next := getBuffer()
+		defer next.free()
+		require.LessOrEqual(t, next.Cap(), maxPoolBufCap, "超大缓冲必须被丢弃而不是回收")
 	})
 }
 

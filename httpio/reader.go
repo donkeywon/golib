@@ -168,10 +168,6 @@ func (r *Reader) readNoRange(p []byte) (n int, err error) {
 	var remain int64
 	if r.opt.limit > 0 {
 		if remain = r.endAtomic.Load() - r.Offset(); remain <= 0 {
-			if r.respBody != nil {
-				_ = r.respBody.Close()
-				r.respBody = nil
-			}
 			r.noRangeErr = io.EOF
 			return 0, io.EOF
 		}

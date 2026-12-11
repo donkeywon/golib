@@ -942,9 +942,10 @@ func TestTaskd_Submit_StateChangedBeforeRun(t *testing.T) {
 	require.Eventually(t, func() bool { return !td.IsTaskExists("t1") }, 2*time.Second, 5*time.Millisecond)
 }
 
-// TestTaskd_Submit_StoppingDuringCreate cancels taskd from inside a create hook,
-// i.e. between createAndSubmit's two shutdown checks.
-func TestTaskd_Submit_StoppingDuringCreate(t *testing.T) {
+// TestTaskd_Submit_StoppingFromCreateHook cancels taskd from inside a create
+// hook. The hook runs after createAndSubmit's second shutdown check, so the
+// cancellation is observed by submit's own check.
+func TestTaskd_Submit_StoppingFromCreateHook(t *testing.T) {
 	td := newTestTaskd(t)
 	tdCtx, stopTd := context.WithCancel(context.Background())
 	defer stopTd()

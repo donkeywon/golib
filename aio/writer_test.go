@@ -248,8 +248,15 @@ func TestAsyncWriter_WriteMidLoopClosed(t *testing.T) {
 			close(closed)
 		}()
 
-		_, _ = w.Write([]byte("abcd"))
+		n, err := w.Write([]byte("abcd"))
 		<-closed
+		if err != nil {
+			require.ErrorIs(t, err, io.ErrClosedPipe, "闭后写必须报 ErrClosedPipe")
+			require.LessOrEqual(t, n, 4)
+			require.GreaterOrEqual(t, n, 0)
+		} else {
+			require.Equal(t, 4, n)
+		}
 		forceStop(w)
 	}
 }
@@ -359,11 +366,12 @@ func TestAsyncWriter_FlushBlocksThenClose(t *testing.T) {
 
 func TestAsyncWriter_Close(t *testing.T) {
 	tests := []struct {
-		name    string
-		opts    []Option
-		sink    io.Writer
-		prep    func(t *testing.T, w *AsyncWriter)
-		wantErr error
+		name     string
+		opts     []Option
+		sink     io.Writer
+		prep     func(t *testing.T, w *AsyncWriter)
+		wantErr  error
+		wantSink string
 	}{
 		{
 			name: "never written",
@@ -371,24 +379,26 @@ func TestAsyncWriter_Close(t *testing.T) {
 			sink: discard{},
 		},
 		{
-			name: "flushes buffered bytes",
-			opts: []Option{BufSize(8)},
-			sink: &recordingSink{},
+			name:     "flushes buffered bytes",
+			opts:     []Option{BufSize(8)},
+			sink:     &recordingSink{},
+			wantSink: "abc",
 			prep: func(t *testing.T, w *AsyncWriter) {
 				_, err := w.Write([]byte("abc"))
 				require.NoError(t, err)
 			},
 		},
 		{
-			name: "skips flush when an async error is pending",
-			opts: []Option{BufSize(8)},
-			sink: &recordingSink{},
+			name:     "skips flush when an async error is pending",
+			opts:     []Option{BufSize(8)},
+			sink:     &recordingSink{},
+			wantErr:  errTestFail,
+			wantSink: "",
 			prep: func(t *testing.T, w *AsyncWriter) {
 				_, err := w.Write([]byte("abc"))
 				require.NoError(t, err)
 				w.asyncWriteErr.Add(errTestFail)
 			},
-			wantErr: errTestFail,
 		},
 		{
 			name:    "reports underlying write failure",
@@ -424,6 +434,9 @@ func TestAsyncWriter_Close(t *testing.T) {
 				require.NoError(t, err)
 			} else {
 				require.ErrorIs(t, err, tt.wantErr)
+			}
+			if rs, ok := tt.sink.(*recordingSink); ok {
+				require.Equal(t, tt.wantSink, string(rs.bytes()))
 			}
 
 			// Close twice: the second call must not re-run the shutdown path and
@@ -463,7 +476,8 @@ func TestAsyncWriter_DeadlineFlushSkipsBelowMinSize(t *testing.T) {
 // TestAsyncWriter_DeadlineStopsWhenClosed covers deadlineFlush reporting
 // "closed" to the deadline goroutine, which then exits.
 func TestAsyncWriter_DeadlineStopsWhenClosed(t *testing.T) {
-	w := NewAsyncWriter(discard{}, BufSize(64), Deadline(time.Millisecond), DeadlineFlushMinSize(1))
+	sink := &recordingSink{}
+	w := NewAsyncWriter(sink, BufSize(64), Deadline(time.Millisecond), DeadlineFlushMinSize(1))
 	_, err := w.Write([]byte("abc"))
 	require.NoError(t, err)
 
@@ -474,7 +488,9 @@ func TestAsyncWriter_DeadlineStopsWhenClosed(t *testing.T) {
 	close(w.closedCh)
 	w.mu.Unlock()
 
+	// 让 deadline goroutine 有机会观察到 closed 并退出
 	time.Sleep(5 * time.Millisecond)
+	require.Empty(t, sink.bytes(), "关闭后 deadline flush 不得再写 sink")
 	forceStop(w)
 }
 

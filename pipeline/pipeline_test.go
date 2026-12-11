@@ -136,14 +136,17 @@ func TestRun(t *testing.T) {
 	})
 
 	t.Run("success end to end with wrappers", func(t *testing.T) {
+		var teeSide, multiSide bytes.Buffer
 		var out bytes.Buffer
 		p := New().
-			From(strings.NewReader("hello"), Tee(&bytes.Buffer{})).
+			From(strings.NewReader("hello"), Tee(&teeSide)).
 			Stage(copyWorkerT{}, WrapReader(BufRead(16))).
 			Stage(copyWorkerT{}, WrapWriter(BufWrite(16))).
-			To(&out, MultiWrite(&bytes.Buffer{}))
+			To(&out, MultiWrite(&multiSide))
 		require.NoError(t, p.Run(context.Background()))
 		assert.Equal(t, "hello", out.String())
+		assert.Equal(t, "hello", teeSide.String(), "Tee 旁路必须收到完整数据")
+		assert.Equal(t, "hello", multiSide.String(), "MultiWrite 旁路必须收到完整数据")
 	})
 
 	t.Run("stage failure joins all errors", func(t *testing.T) {

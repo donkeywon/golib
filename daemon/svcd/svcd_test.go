@@ -392,11 +392,19 @@ func TestSetCfgAndRun(t *testing.T) {
 // ── 包级 API ───────────────────────────────────────────────────────────────
 
 func TestPackageReg(t *testing.T) {
+	old := defaultRegistry
+	defaultRegistry = NewRegistry()
+	t.Cleanup(func() { defaultRegistry = old })
+
 	Reg[testCfg]("pkgns", "pkgm", "pkgn", func() Svc { return &testSvc{} }, func() testCfg { return testCfg{} })
 	assert.Contains(t, DefaultRegistry().fqns, "pkgns.pkgm.pkgn")
 }
 
 func TestPackageGet(t *testing.T) {
+	old := defaultRegistry
+	defaultRegistry = NewRegistry()
+	t.Cleanup(func() { defaultRegistry = old })
+
 	Reg[testCfg]("getns", "getm", "getn", func() Svc { return &testSvc{} }, func() testCfg { return testCfg{} })
 
 	oldArgs := os.Args

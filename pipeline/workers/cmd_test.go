@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -165,13 +166,13 @@ func TestCmdRun(t *testing.T) {
 		}
 	})
 
-	t.Run("signaled via seam", func(t *testing.T) {
-		old := isSignaled
-		isSignaled = func(error) (bool, bool, syscall.Signal) { return true, false, syscall.SIGTERM }
-		defer func() { isSignaled = old }()
+	t.Run("signaled", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("windows has no signaled process states")
+		}
 
 		ctx, logs := logCtx(t)
-		err := NewCmd("sh", "-c", "exit 9").Run(ctx, nil, io.Discard)
+		err := NewCmd("sh", "-c", "kill -TERM $$").Run(ctx, nil, io.Discard)
 		require.Error(t, err)
 		assert.Contains(t, logs.String(), "cmd signaled")
 	})

@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -149,12 +150,13 @@ func linkPath(target string) string {
 
 func TestReaderRead(t *testing.T) {
 	tests := []struct {
-		name    string
-		setup   func(t *testing.T, r *Reader, path string)
-		bufLen  int
-		want    string
-		wantErr error
-		eof     bool
+		name        string
+		setup       func(t *testing.T, r *Reader, path string)
+		bufLen      int
+		want        string
+		wantErr     error
+		eof         bool
+		skipWindows bool
 	}{
 		{
 			name:   "reads existing content",
@@ -175,7 +177,10 @@ func TestReaderRead(t *testing.T) {
 			eof:    true,
 		},
 		{
-			name: "removed file reports ErrFileRemoved",
+			// os.Open 在 Windows 上不含 FILE_SHARE_DELETE, 打开中的文件无法被
+			// 删除/改名, 该平台观测不到这两个事件 (生产限制)。
+			name:        "removed file reports ErrFileRemoved",
+			skipWindows: true,
 			setup: func(t *testing.T, r *Reader, path string) {
 				go func() {
 					time.Sleep(50 * time.Millisecond)
@@ -186,7 +191,8 @@ func TestReaderRead(t *testing.T) {
 			wantErr: ErrFileRemoved,
 		},
 		{
-			name: "renamed file reports ErrFileRenamed",
+			name:        "renamed file reports ErrFileRenamed",
+			skipWindows: true,
 			setup: func(t *testing.T, r *Reader, path string) {
 				go func() {
 					time.Sleep(50 * time.Millisecond)
@@ -213,13 +219,16 @@ func TestReaderRead(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.skipWindows && runtime.GOOS == "windows" {
+				t.Skip("os.Open share mode prevents observing remove/rename on windows")
+			}
+
 			dir := t.TempDir()
 			path := filepath.Join(dir, "a.log")
 			writeFile(t, path, "0123456789")
 
 			r, err := NewReader(path, Offset(10)) // start at EOF so Read has to wait
 			require.NoError(t, err)
-			defer r.Close()
 
 			if tt.name == "reads existing content" || tt.bufLen == 0 {
 				// these cases read from the beginning
@@ -227,6 +236,7 @@ func TestReaderRead(t *testing.T) {
 				r, err = NewReader(path)
 				require.NoError(t, err)
 			}
+			defer r.Close() // 重建后注册, 保证最终 reader 被关闭 (Windows 上句柄不释放会卡 TempDir 清理)
 
 			if tt.setup != nil {
 				tt.setup(t, r, path)
@@ -564,19 +574,24 @@ func TestReaderPollWatcherClosed(t *testing.T) {
 
 func TestCheckFileLifecycle(t *testing.T) {
 	tests := []struct {
-		name     string
-		action   func(t *testing.T, path string, r *Reader)
-		wantErr  error
-		wantPend error
+		name        string
+		action      func(t *testing.T, path string, r *Reader)
+		wantErr     error
+		wantPend    error
+		skipWindows bool
 	}{
 		{name: "unchanged file"},
 		{
-			name:     "removed file",
-			action:   func(t *testing.T, path string, _ *Reader) { require.NoError(t, os.Remove(path)) },
-			wantPend: ErrFileRemoved,
+			// os.Open 在 Windows 上不含 FILE_SHARE_DELETE, 打开中的文件无法被
+			// 删除/改名, 该平台观测不到这两个事件 (生产限制)。
+			name:        "removed file",
+			action:      func(t *testing.T, path string, _ *Reader) { require.NoError(t, os.Remove(path)) },
+			wantPend:    ErrFileRemoved,
+			skipWindows: true,
 		},
 		{
-			name: "replaced file is a rename",
+			name:        "replaced file is a rename",
+			skipWindows: true,
 			action: func(t *testing.T, path string, _ *Reader) {
 				require.NoError(t, os.Rename(path, path+".1"))
 				writeFile(t, path, "new")
@@ -592,6 +607,10 @@ func TestCheckFileLifecycle(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.skipWindows && runtime.GOOS == "windows" {
+				t.Skip("os.Open share mode prevents observing remove/rename on windows")
+			}
+
 			dir := t.TempDir()
 			path := filepath.Join(dir, "a.log")
 			writeFile(t, path, "x")
@@ -734,6 +753,9 @@ func TestCloseWithErrJoined(t *testing.T) {
 
 // TestNewReaderOpenError covers the os.Open failure (stat succeeds, open does not).
 func TestNewReaderOpenError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("windows chmod does not block same-user access")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("running as root: permission checks do not apply")
 	}
@@ -788,6 +810,9 @@ func TestWatcherLoopErrorDispatch(t *testing.T) {
 // lockDir removes all permissions from dir so that stat-ing paths inside it fails.
 func lockDir(t *testing.T, dir string) {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("windows chmod does not block directory access")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("running as root: permission checks do not apply")
 	}

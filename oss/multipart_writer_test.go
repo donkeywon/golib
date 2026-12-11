@@ -4,8 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -26,6 +30,14 @@ type fakeS3 struct {
 	completeCode int
 	completeBody string
 	abortStatus  int
+
+	// initReady 在服务端即将返回 UploadId 时关闭, 用于精确控制 Close 时机
+	initReady chan struct{}
+	initOnce  sync.Once
+
+	mu          sync.Mutex
+	partBodies  []string // 分片内容 (到达顺序)
+	completeXML string
 
 	inits     atomic.Int32
 	aborts    atomic.Int32
@@ -54,6 +66,9 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && q.Has("uploads"):
 		f.inits.Add(1)
 		time.Sleep(f.initDelay)
+		if f.initReady != nil {
+			f.initOnce.Do(func() { close(f.initReady) })
+		}
 		code := orDefault(f.initStatus, http.StatusOK)
 		w.WriteHeader(code)
 		switch {
@@ -64,12 +79,24 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case q.Get("comp") == "block":
 		f.parts.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		f.mu.Lock()
+		f.partBodies = append(f.partBodies, string(body))
+		f.mu.Unlock()
 		w.WriteHeader(http.StatusCreated)
 	case q.Get("comp") == "blocklist":
 		f.completes.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		f.mu.Lock()
+		f.completeXML = string(body)
+		f.mu.Unlock()
 		w.WriteHeader(http.StatusCreated)
 	case r.Method == http.MethodPut && q.Has("partNumber"):
 		f.parts.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		f.mu.Lock()
+		f.partBodies = append(f.partBodies, string(body))
+		f.mu.Unlock()
 		code := orDefault(f.partStatus, http.StatusOK)
 		if code != http.StatusOK {
 			w.WriteHeader(code)
@@ -84,6 +111,10 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(orDefault(f.abortStatus, http.StatusNoContent))
 	case r.Method == http.MethodPost && q.Has("uploadId"):
 		f.completes.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		f.mu.Lock()
+		f.completeXML = string(body)
+		f.mu.Unlock()
 		code := orDefault(f.completeCode, http.StatusOK)
 		w.WriteHeader(code)
 		switch {
@@ -231,7 +262,8 @@ func TestMultiPartWriterCloseDuringInit(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			f, url := newFakeS3(t, 300*time.Millisecond)
+			f, url := newFakeS3(t, 0)
+			f.initReady = make(chan struct{})
 			w := newTestWriter(url, tt.parallel)
 
 			done := make(chan error, 1)
@@ -240,20 +272,18 @@ func TestMultiPartWriterCloseDuringInit(t *testing.T) {
 				done <- err
 			}()
 
-			time.Sleep(50 * time.Millisecond) // let Write block inside initMultiPart
-
+			// 服务端即将返回 UploadId 的瞬间触发 Close: 取消会杀死在途的 init
+			// 请求, 因此这里不会产生 upload session, abort 次数为 0 才是正确
+			// 且无泄漏的结局; "init 成功后 Close 再 abort" 由 CloseStates 覆盖。
+			<-f.initReady
 			closeErr := w.Close()
 			writeErr := <-done
 
-			// Write must not report success when the writer closed under it
-			require.Error(t, writeErr)
-
-			// Either init never produced an uploadID, or Close aborted it
-			if w.uploadID != "" {
-				require.Positive(t, f.aborts.Load(), "upload session %q was left un-aborted", w.uploadID)
-			}
+			require.Error(t, writeErr, "Write must not report success when the writer closed under it")
+			require.NoError(t, closeErr)
+			require.Empty(t, w.uploadID)
+			require.Zero(t, f.aborts.Load(), "init 未完成, 不得产生孤儿 session 的 abort")
 			require.Zero(t, f.completes.Load())
-			_ = closeErr
 		})
 	}
 }
@@ -267,6 +297,54 @@ func TestMultiPartWriterCloseWithoutWrite(t *testing.T) {
 	require.Zero(t, f.inits.Load(), "Close must not create an upload session")
 	require.Zero(t, f.aborts.Load())
 	require.Zero(t, f.completes.Load())
+}
+
+// TestMultiPartWriterCloseWithError covers the forced-close semantics.
+func TestMultiPartWriterCloseWithError(t *testing.T) {
+	t.Run("nil equals close", func(t *testing.T) {
+		f, url := newFakeS3(t, 0)
+		w := newTestWriter(url, 1)
+
+		require.NoError(t, w.CloseWithError(nil))
+		require.Zero(t, f.inits.Load())
+		require.Zero(t, f.aborts.Load())
+	})
+
+	t.Run("force aborts an initialized session", func(t *testing.T) {
+		f, url := newFakeS3(t, 0)
+		w := newTestWriter(url, 1)
+
+		require.NoError(t, w.initLocked())
+		require.NotEmpty(t, w.uploadID)
+
+		require.NoError(t, w.CloseWithError(io.ErrClosedPipe))
+		require.EqualValues(t, 1, f.aborts.Load())
+		require.Zero(t, f.completes.Load())
+	})
+
+	t.Run("abort error surfaces", func(t *testing.T) {
+		f, url := newFakeS3(t, 0)
+		f.abortStatus = http.StatusInternalServerError
+		w := newTestWriter(url, 1)
+
+		require.NoError(t, w.initLocked())
+
+		err := w.CloseWithError(io.ErrClosedPipe)
+		require.Error(t, err, "abort 失败的错误必须透出")
+		require.EqualValues(t, 1, f.aborts.Load())
+	})
+
+	t.Run("upload error wins over forced", func(t *testing.T) {
+		f, url := newFakeS3(t, 0)
+		w := newTestWriter(url, 1)
+
+		require.NoError(t, w.initLocked())
+		w.uploadErrs.Add(errors.New("upload boom"))
+
+		err := w.CloseWithError(io.ErrClosedPipe)
+		require.EqualError(t, err, "upload boom")
+		require.EqualValues(t, 1, f.aborts.Load())
+	})
 }
 
 func TestMultiPartWriterWriteAfterClose(t *testing.T) {
@@ -688,6 +766,7 @@ func TestMultiPartWriterReusesSmallBuffer(t *testing.T) {
 	f, url := newFakeS3(t, 0)
 	w := newTestWriter(url, 2)
 	w.initialized = true
+	w.curPartNo = 1 // 镜像 initLocked 的初始化
 	w.bufCh = make(chan []byte, 2)
 	w.bufCh <- make([]byte, 1)
 	w.parallelUploadPartReqCh = make(chan *uploadPartReq, 1)
@@ -696,8 +775,49 @@ func TestMultiPartWriterReusesSmallBuffer(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 10, n)
 
+	// 取出上传请求, 验证池化缓冲扩容后内容与长度完整
+	select {
+	case req := <-w.parallelUploadPartReqCh:
+		require.Equal(t, "0123456789", string(req.b))
+		require.Equal(t, 1, req.partNo)
+	default:
+		t.Fatal("expected a part request on the parallel channel")
+	}
+
 	close(w.closeCh)
 	require.Zero(t, f.completes.Load())
+}
+
+// TestMultiPartWriterPartOrderAndContent verifies the fake endpoint actually
+// sees the uploaded bytes and the CompleteMultipartUpload XML in part order.
+func TestMultiPartWriterPartOrderAndContent(t *testing.T) {
+	f, url := newFakeS3(t, 0)
+	w := newTestWriter(url, 3)
+
+	for _, s := range []string{"aa", "bb", "cc"} {
+		_, err := w.Write([]byte(s))
+		require.NoError(t, err)
+	}
+	require.NoError(t, w.Close())
+
+	f.mu.Lock()
+	bodies := slices.Clone(f.partBodies)
+	xml := f.completeXML
+	f.mu.Unlock()
+
+	slices.Sort(bodies)
+	require.Equal(t, []string{"aa", "bb", "cc"}, bodies, "分片内容必须完整送达")
+	require.EqualValues(t, 1, f.completes.Load())
+
+	// Complete 请求中的 PartNumber 必须按 1,2,3 顺序出现
+	var idx []int
+	for _, n := range []string{"1", "2", "3"} {
+		idx = append(idx, strings.Index(xml, "<PartNumber>"+n+"</PartNumber>"))
+	}
+	require.NotContains(t, idx, -1, "complete XML 缺少 PartNumber: %s", xml)
+	for i := 1; i < len(idx); i++ {
+		require.Less(t, idx[i-1], idx[i], "complete XML 分片顺序错误: %s", xml)
+	}
 }
 
 // TestMultiPartWriterCompleteAbortsEmptySession covers Close of an initialised

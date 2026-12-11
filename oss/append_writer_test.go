@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,6 +23,9 @@ type fakeAppend struct {
 	creates  atomic.Int32
 	appends  atomic.Int32
 	requests atomic.Int32
+
+	mu        sync.Mutex
+	positions []string // 每次 append 记录的 position/Appendpos 值
 }
 
 func newFakeAppend(t *testing.T) (*fakeAppend, string) {
@@ -30,6 +34,18 @@ func newFakeAppend(t *testing.T) (*fakeAppend, string) {
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
 	return f, srv.URL + "/bucket/key"
+}
+
+func (f *fakeAppend) recordPosition(v string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.positions = append(f.positions, v)
+}
+
+func (f *fakeAppend) positionsSeen() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.positions...)
 }
 
 func (f *fakeAppend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -42,9 +58,11 @@ func (f *fakeAppend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(orDefault(f.createStatus, http.StatusCreated))
 	case q.Get("comp") == "appendblock":
 		f.appends.Add(1)
+		f.recordPosition(r.Header.Get("X-Ms-Blob-Condition-Appendpos"))
 		w.WriteHeader(orDefault(f.appendStatus, http.StatusCreated))
 	case q.Has("append"):
 		f.appends.Add(1)
+		f.recordPosition(q.Get("position"))
 		code := orDefault(f.appendStatus, http.StatusOK)
 		if code == http.StatusOK && !f.noNextPosition {
 			w.Header().Set("X-Rgw-Next-Append-Position", orDefaultString(f.nextPosition, "5"))
@@ -106,59 +124,65 @@ func TestNewAppendWriter(t *testing.T) {
 
 func TestAppendWriterWrite(t *testing.T) {
 	tests := []struct {
-		name        string
-		blob        bool
-		offset      int64
-		payload     []byte
-		writes      int
-		prepare     func(t *testing.T, w *AppendWriter, f *fakeAppend)
-		wantErr     bool
-		wantOffset  int64
-		wantCreates int32
-		wantAppends int32
+		name         string
+		blob         bool
+		offset       int64
+		payload      []byte
+		writes       int
+		prepare      func(t *testing.T, w *AppendWriter, f *fakeAppend)
+		wantErr      bool
+		wantOffset   int64
+		wantCreates  int32
+		wantAppends  int32
+		wantPosition []string
 	}{
 		{
-			name:        "oss",
-			payload:     []byte("hello"),
-			wantOffset:  5,
-			wantAppends: 1,
+			name:         "oss",
+			payload:      []byte("hello"),
+			wantOffset:   5,
+			wantAppends:  1,
+			wantPosition: []string{"0"},
 		},
 		{
-			name:        "oss with offset",
-			offset:      10,
-			payload:     []byte("hello"),
-			wantOffset:  5, // server reports the absolute next position
-			wantAppends: 1,
+			name:         "oss with offset",
+			offset:       10,
+			payload:      []byte("hello"),
+			wantOffset:   5, // server reports the absolute next position
+			wantAppends:  1,
+			wantPosition: []string{"10"},
 		},
 		{
 			name:    "oss zero length",
 			payload: nil,
 		},
 		{
-			name:        "blob",
-			blob:        true,
-			payload:     []byte("hello"),
-			wantOffset:  5,
-			wantCreates: 1,
-			wantAppends: 1,
+			name:         "blob",
+			blob:         true,
+			payload:      []byte("hello"),
+			wantOffset:   5,
+			wantCreates:  1,
+			wantAppends:  1,
+			wantPosition: []string{"0"},
 		},
 		{
 			// offset > 0 说明 blob 已存在, 不能再 create
-			name:        "blob with offset skips create",
-			blob:        true,
-			offset:      5,
-			payload:     []byte("hello"),
-			wantOffset:  10,
-			wantAppends: 1,
+			name:         "blob with offset skips create",
+			blob:         true,
+			offset:       5,
+			payload:      []byte("hello"),
+			wantOffset:   10,
+			wantAppends:  1,
+			wantPosition: []string{"5"},
 		},
 		{
-			name:        "blob created once for several writes",
-			blob:        true,
-			payload:     []byte("ab"),
-			writes:      2,
-			wantOffset:  4,
-			wantCreates: 1,
-			wantAppends: 2,
+			name:         "blob created once for several writes",
+			blob:         true,
+			payload:      []byte("ab"),
+			writes:       2,
+			wantOffset:   4,
+			wantCreates:  1,
+			wantAppends:  2,
+			wantPosition: []string{"0", "2"},
 		},
 		{
 			name:    "closed writer",
@@ -175,25 +199,28 @@ func TestAppendWriterWrite(t *testing.T) {
 			wantCreates: 1,
 		},
 		{
-			name:        "append fails",
-			payload:     []byte("hello"),
-			prepare:     func(_ *testing.T, _ *AppendWriter, f *fakeAppend) { f.appendStatus = http.StatusInternalServerError },
-			wantErr:     true,
-			wantAppends: 1,
+			name:         "append fails",
+			payload:      []byte("hello"),
+			prepare:      func(_ *testing.T, _ *AppendWriter, f *fakeAppend) { f.appendStatus = http.StatusInternalServerError },
+			wantErr:      true,
+			wantAppends:  1,
+			wantPosition: []string{"0"},
 		},
 		{
-			name:        "next position missing",
-			payload:     []byte("hello"),
-			prepare:     func(_ *testing.T, _ *AppendWriter, f *fakeAppend) { f.noNextPosition = true },
-			wantErr:     true,
-			wantAppends: 1,
+			name:         "next position missing",
+			payload:      []byte("hello"),
+			prepare:      func(_ *testing.T, _ *AppendWriter, f *fakeAppend) { f.noNextPosition = true },
+			wantErr:      true,
+			wantAppends:  1,
+			wantPosition: []string{"0"},
 		},
 		{
-			name:        "next position not a number",
-			payload:     []byte("hello"),
-			prepare:     func(_ *testing.T, _ *AppendWriter, f *fakeAppend) { f.nextPosition = "abc" },
-			wantErr:     true,
-			wantAppends: 1,
+			name:         "next position not a number",
+			payload:      []byte("hello"),
+			prepare:      func(_ *testing.T, _ *AppendWriter, f *fakeAppend) { f.nextPosition = "abc" },
+			wantErr:      true,
+			wantAppends:  1,
+			wantPosition: []string{"0"},
 		},
 	}
 
@@ -225,6 +252,7 @@ func TestAppendWriterWrite(t *testing.T) {
 			}
 			require.Equal(t, tt.wantCreates, f.creates.Load())
 			require.Equal(t, tt.wantAppends, f.appends.Load())
+			require.Equal(t, tt.wantPosition, f.positionsSeen(), "append 的 position/Appendpos 必须与写入偏移一致")
 		})
 	}
 }

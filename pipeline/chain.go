@@ -164,6 +164,11 @@ type flusherNoErr interface {
 	Flush()
 }
 
+type closeWithError interface {
+	io.Closer
+	CloseWithError(error) error
+}
+
 func closeWriters(ws []io.Writer, force bool) error {
 	if len(ws) == 0 {
 		return nil
@@ -190,8 +195,6 @@ func closeReaders(rs []io.Reader, force bool) error {
 	return errors.Join(allErr...)
 }
 
-var closePipeWriterGraceful = func(w *io.PipeWriter) error { return w.Close() }
-
 func closeWriter(w io.Writer, force bool) (err error) {
 	if reflects.IsNil(w) {
 		return nil
@@ -205,12 +208,14 @@ func closeWriter(w io.Writer, force bool) (err error) {
 	switch c := w.(type) {
 	case sideCloser:
 		return c.closeSides(force)
-	case *io.PipeWriter:
+	case closeWithError:
+		var e error
 		if force {
-			_ = c.CloseWithError(io.ErrClosedPipe)
-			return nil
+			e = c.CloseWithError(io.ErrClosedPipe)
+		} else {
+			e = c.Close()
 		}
-		if e := closePipeWriterGraceful(c); e != nil {
+		if e != nil {
 			err = errs.Wrapf(e, "close writer failed: %T", w)
 		}
 	case io.Closer:

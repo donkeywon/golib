@@ -239,7 +239,7 @@ func (r *Reader) wait() (fsnotify.Op, bool, error) {
 func (r *Reader) checkFileLifecycle() error {
 	fdFi, err := r.file.Stat()
 	if err != nil {
-		if errors.Is(err, os.ErrClosed) {
+		if isClosedErr(err) {
 			return io.EOF
 		}
 		return err
@@ -261,7 +261,7 @@ func (r *Reader) checkFileLifecycle() error {
 func (r *Reader) resetOffsetIfTruncated() (bool, error) {
 	fi, err := r.file.Stat()
 	if err != nil {
-		if errors.Is(err, os.ErrClosed) {
+		if isClosedErr(err) {
 			return false, io.EOF
 		}
 		return false, err
@@ -271,7 +271,7 @@ func (r *Reader) resetOffsetIfTruncated() (bool, error) {
 	}
 	_, err = r.file.Seek(0, io.SeekStart)
 	if err != nil {
-		if errors.Is(err, os.ErrClosed) {
+		if isClosedErr(err) {
 			return false, io.EOF
 		}
 		return false, err
@@ -288,7 +288,7 @@ func (r *Reader) read(p []byte) (int, error) {
 	if err == nil || err == io.EOF {
 		return nr, nil
 	}
-	if errors.Is(err, os.ErrClosed) {
+	if isClosedErr(err) {
 		return nr, io.EOF
 	}
 	return nr, err

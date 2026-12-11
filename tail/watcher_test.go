@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -54,15 +55,21 @@ func TestCanonicalPath(t *testing.T) {
 	link := filepath.Join(dir, "link.log")
 	require.NoError(t, os.Symlink(file, link))
 
+	// canonicalPath 在 Windows 上会把 8.3 短名解析为长名, 以 EvalSymlinks 归一
+	resolved := file
+	if p, err := filepath.EvalSymlinks(file); err == nil {
+		resolved = p
+	}
+
 	tests := []struct {
 		name    string
 		path    string
 		want    string
 		wantErr bool
 	}{
-		{name: "absolute path unchanged", path: file, want: file},
-		{name: "relative path becomes absolute", path: relPath(t, file), want: file},
-		{name: "symlink is resolved", path: link, want: file},
+		{name: "absolute path unchanged", path: file, want: resolved},
+		{name: "relative path becomes absolute", path: relPath(t, file), want: resolved},
+		{name: "symlink is resolved", path: link, want: resolved},
 		{
 			name: "missing file falls back to absolute path",
 			path: filepath.Join(dir, "missing.log"),
@@ -88,7 +95,10 @@ func relPath(t *testing.T, abs string) string {
 	cwd, err := os.Getwd()
 	require.NoError(t, err)
 	rel, err := filepath.Rel(cwd, abs)
-	require.NoError(t, err)
+	if err != nil {
+		// 跨盘符 (如 cwd 在 D:, TempDir 在 C:) 无法构造相对路径
+		t.Skipf("cannot make %s relative to %s: %v", abs, cwd, err)
+	}
 	require.False(t, filepath.IsAbs(rel), "expected a relative path")
 	return rel
 }
@@ -268,7 +278,12 @@ func TestSubscriptionPath(t *testing.T) {
 	require.NoError(t, err)
 	defer sub.Close()
 
-	require.Equal(t, file, sub.Path())
+	// canonicalPath 在 Windows 上会把 8.3 短名解析为长名, 以 EvalSymlinks 归一
+	want := file
+	if resolved, err := filepath.EvalSymlinks(file); err == nil {
+		want = resolved
+	}
+	require.Equal(t, want, sub.Path())
 	require.NotNil(t, sub.Notify())
 }
 
@@ -703,6 +718,9 @@ func TestNewWatcherBufferedFsnotifyError(t *testing.T) {
 
 // TestSubscribeAbsError drives the filepath.Abs failure by removing the cwd.
 func TestSubscribeAbsError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("windows cannot remove the current working directory")
+	}
 	dir := t.TempDir()
 	t.Chdir(dir)
 	require.NoError(t, os.Remove(dir))

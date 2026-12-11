@@ -40,11 +40,6 @@ type sliceLoggerCreator []int
 
 func (s *sliceLoggerCreator) Create() (zerolog.Logger, error) { return zerolog.Nop(), nil }
 
-// sliceProvider 不可比较, 覆盖 RegCfgProvider 的 dedupe 跳过分支
-type sliceProvider []AdditionalCfg
-
-func (p sliceProvider) AdditionalCfgs() []AdditionalCfg { return p }
-
 type testDaemonCfg struct {
 	Name string `yaml:"name" json:"name" validate:"required"`
 	Num  int    `yaml:"num"  json:"num"`
@@ -945,11 +940,21 @@ func TestWatchSignals(t *testing.T) {
 	})
 
 	t.Run("ctx done stops watcher", func(t *testing.T) {
+		old := newSignalChan
+		defer func() { newSignalChan = old }()
+
+		sigCh := make(chan os.Signal, 1)
+		newSignalChan = func() chan os.Signal { return sigCh }
+
 		ctx, cancel := context.WithCancelCause(context.Background())
 		cancel(errBoom)
 
 		stop := watchSignals(ctx, cancel)
 		stop()
+
+		// 事后信号既不得被消费导致 panic, 也不得改写 cause
+		sigCh <- syscall.SIGTERM
+		assert.ErrorIs(t, context.Cause(ctx), errBoom)
 	})
 }
 

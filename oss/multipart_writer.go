@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/avast/retry-go/v4"
 	"github.com/donkeywon/golib/errs"
@@ -45,6 +46,7 @@ type MultiPartWriter struct {
 	uploadErrs              errs.LoadOnceError
 	parallelWg              sync.WaitGroup
 	closeOnce               func() error
+	forceAborted            atomic.Bool
 	closeCh                 chan struct{}
 	mu                      sync.Mutex
 }
@@ -59,10 +61,14 @@ func NewMultiPartWriter(ctx context.Context, cfg Cfg) *MultiPartWriter {
 	w.ctx, w.cancel = context.WithCancel(ctx)
 
 	w.closeOnce = sync.OnceValue(func() error {
+		forced := w.forceAborted.Load()
 		close(w.closeCh)
 
 		interrupted := false
-		if !w.writeMu.TryLock() {
+		if forced {
+			w.cancel()
+			w.writeMu.Lock()
+		} else if !w.writeMu.TryLock() {
 			interrupted = true
 			w.cancel()
 			w.writeMu.Lock()
@@ -81,11 +87,11 @@ func NewMultiPartWriter(ctx context.Context, cfg Cfg) *MultiPartWriter {
 		defer w.cancel()
 
 		ctxErr := ctx.Err()
-		if w.uploadErrs.Has() || aborted || interrupted || ctxErr != nil {
+		if forced || w.uploadErrs.Has() || aborted || interrupted || ctxErr != nil {
 			var err error
 			if w.uploadErrs.Has() {
 				err = w.uploadErrs.LoadOnce()
-			} else if ctxErr != nil {
+			} else if !forced && ctxErr != nil {
 				err = ctxErr
 			} else if interrupted && !aborted {
 				err = errWriterClosed
@@ -230,6 +236,15 @@ func (w *MultiPartWriter) handleResult(r uploadPartResult) {
 }
 
 func (w *MultiPartWriter) Close() error {
+	return w.closeOnce()
+}
+
+// CloseWithError 强制关闭写入器: err 非 nil 时标记 force-abort (取消在途写入
+// 并 abort 上传会话), 且该错误优先于 ctx.Err(); err 为 nil 时与 Close() 等价。
+func (w *MultiPartWriter) CloseWithError(err error) error {
+	if err != nil {
+		w.forceAborted.Store(true)
+	}
 	return w.closeOnce()
 }
 
