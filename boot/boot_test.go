@@ -3,6 +3,7 @@ package boot
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -715,7 +716,10 @@ func TestCloneLoggerCreator(t *testing.T) {
 
 func TestCreateOptions(t *testing.T) {
 	creator := &fakeLoggerCreator{}
-	var created Daemon
+	var (
+		created Daemon
+		typed   *testDaemon
+	)
 
 	tests := []struct {
 		name   string
@@ -765,6 +769,16 @@ func TestCreateOptions(t *testing.T) {
 			},
 		},
 		{
+			// 泛型版本: 回调直接声明具体类型, 不用再断言
+			name: "OnCreated with concrete type",
+			opts: []Option{OnCreated("d2", func(_ context.Context, d *testDaemon) { typed = d })},
+			verify: func(t *testing.T, o booterOption) {
+				d := &testDaemon{cfg: testDaemonCfg{Name: "typed"}}
+				o.onCreated["d2"](context.Background(), d)
+				assert.Same(t, d, typed)
+			},
+		},
+		{
 			name: "DaemonStopTimeout positive",
 			opts: []Option{DaemonStopTimeout(time.Second)},
 			verify: func(t *testing.T, o booterOption) {
@@ -784,6 +798,35 @@ func TestCreateOptions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			o := createOptions(tc.opts...)
 			tc.verify(t, o)
+		})
+	}
+}
+
+func TestOnCreatedTypeMismatch(t *testing.T) {
+	tests := []struct {
+		name   string
+		hook   Option
+		daemon Daemon
+	}{
+		{
+			name:   "concrete type mismatch",
+			hook:   OnCreated("d1", func(context.Context, *testDaemon) {}),
+			daemon: &plainDaemon{},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			o := createOptions(tc.hook)
+
+			recovered := func() (p any) {
+				defer func() { p = recover() }()
+				o.onCreated["d1"](context.Background(), tc.daemon)
+				return nil
+			}()
+
+			require.NotNil(t, recovered, "type mismatch must panic instead of silently skipping the hook")
+			assert.Contains(t, fmt.Sprint(recovered), "on created hook of d1")
 		})
 	}
 }

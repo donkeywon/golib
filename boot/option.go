@@ -2,6 +2,7 @@ package boot
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"time"
 
@@ -85,9 +86,15 @@ func WithLoggerCreator(cfgKey string, c LoggerCreator) Option {
 	}
 }
 
-func OnCreated(t DaemonType, f OnCreatedFunc) Option {
+func OnCreated[D Daemon](t DaemonType, f func(context.Context, D)) Option {
 	return func(o *booterOption) {
-		o.onCreated[t] = f
+		o.onCreated[t] = func(ctx context.Context, d Daemon) {
+			dd, ok := d.(D)
+			if !ok {
+				panic(fmt.Errorf("on created hook of %s: daemon is %T, want %s", t, d, reflect.TypeFor[D]()))
+			}
+			f(ctx, dd)
+		}
 	}
 }
 
