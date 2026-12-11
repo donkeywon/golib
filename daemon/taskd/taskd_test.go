@@ -791,7 +791,7 @@ func TestTaskd_Submit(t *testing.T) {
 			td := newTestTaskd(t)
 			ti, post := tt.setup(t, td)
 
-			err := td.submit(ti, tt.wait)
+			_, err := td.submit(ti, tt.wait)
 
 			switch {
 			case tt.wantErr != nil:
@@ -995,7 +995,7 @@ func TestTaskd_Submit_RejectedInline(t *testing.T) {
 			td.pool = &rejectPool{err: tt.poolErr}
 			ti := newTaskInfo(t, newQuickTaskCfg("t1"))
 
-			err := td.submit(ti, false)
+			_, err := td.submit(ti, false)
 
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)

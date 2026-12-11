@@ -40,9 +40,8 @@ type Booter struct {
 	daemonTypes []DaemonType // dependencies in order
 	daemonsMap  map[DaemonType]*daemonInfo
 
-	additionalCfgKeys      []string
-	additionalCfgMap       map[string]AdditionalCfg
-	additionalCfgProviders []AdditionalCfgProvider
+	additionalCfgKeys []string
+	additionalCfgMap  map[string]AdditionalCfg
 
 	stopping atomic.Bool
 }
@@ -93,21 +92,6 @@ func (b *Booter) RegCfg[C any](name string, cfg *C) *Booter {
 	return b
 }
 
-func (b *Booter) RegCfgProvider(p AdditionalCfgProvider) *Booter {
-	if reflects.IsNil(p) {
-		panic("nil additional cfg provider")
-	}
-	if rt := reflect.TypeOf(p); rt.Comparable() {
-		for _, existing := range b.additionalCfgProviders {
-			if reflect.TypeOf(existing) == rt && existing == p {
-				return b
-			}
-		}
-	}
-	b.additionalCfgProviders = append(b.additionalCfgProviders, p)
-	return b
-}
-
 func (b *Booter) Get[D Daemon](typ DaemonType) D {
 	d, exists := b.daemonsMap[typ]
 	if !exists {
@@ -121,6 +105,10 @@ func (b *Booter) Get[D Daemon](typ DaemonType) D {
 }
 
 func (b *Booter) Boot(ctx context.Context, opt ...Option) error {
+	if err := b.createDaemons(); err != nil {
+		return errs.Wrapf(err, "create daemons failed")
+	}
+
 	opts, cfgMap := b.parseFlagsAndLoadCfg(opt...)
 	l := buildLogger(&opts)
 	l.Info().Str("version", buildinfo.Version).Str("build_time", buildinfo.BuildTime).Str("revision", buildinfo.Revision).Time("commit_time", buildinfo.CommitTime).Msg("init")
@@ -131,9 +119,7 @@ func (b *Booter) Boot(ctx context.Context, opt ...Option) error {
 	stopSignals := watchSignals(ctx, cancel)
 	defer stopSignals()
 
-	var err error
-	err = b.createDaemons(ctx, cfgMap, &opts, &l)
-	if err != nil {
+	if err := b.configureDaemons(ctx, cfgMap, &opts, &l); err != nil {
 		if signaled, signal := isSignaled(ctx); signaled {
 			l.Info().Str("signal", signal.String()).Err(err).Msg("signaled")
 			return nil
@@ -141,8 +127,7 @@ func (b *Booter) Boot(ctx context.Context, opt ...Option) error {
 		l.Error().Err(err).Msg("create daemons failed")
 		return errs.Wrapf(err, "create daemons failed")
 	}
-	err = b.initDaemons(ctx, &l)
-	if err != nil {
+	if err := b.initDaemons(ctx, &l); err != nil {
 		if signaled, signal := isSignaled(ctx); signaled {
 			l.Info().Str("signal", signal.String()).Err(err).Msg("signaled")
 			return nil
@@ -181,34 +166,6 @@ var watchSignals = func(ctx context.Context, cancel context.CancelCauseFunc) fun
 		}
 	}()
 	return func() { signal.Stop(sigCh) }
-}
-
-func (b *Booter) collectAdditionalCfgs() []AdditionalCfg {
-	seen := make(map[string]struct{}, len(b.additionalCfgKeys))
-	cfgs := make([]AdditionalCfg, 0, len(b.additionalCfgKeys))
-
-	for _, key := range b.additionalCfgKeys {
-		seen[key] = struct{}{}
-		cfgs = append(cfgs, b.additionalCfgMap[key])
-	}
-
-	for _, provider := range b.additionalCfgProviders {
-		for _, ac := range provider.AdditionalCfgs() {
-			if ac.name == "" || ac.ptr == nil || ac.clone == nil {
-				panic("invalid additional cfg: use boot.NewAdditionalCfg")
-			}
-			if slices.Contains(b.daemonTypes, DaemonType(ac.name)) {
-				panic("cfg name conflict with daemon: " + ac.name)
-			}
-			if _, dup := seen[ac.name]; dup {
-				panic("duplicate additional cfg name: " + ac.name)
-			}
-			seen[ac.name] = struct{}{}
-			cfgs = append(cfgs, ac)
-		}
-	}
-
-	return cfgs
 }
 
 func (b *Booter) parseFlagsAndLoadCfg(opt ...Option) (booterOption, map[string]any) {
@@ -272,8 +229,22 @@ func buildLogger(options *booterOption) zerolog.Logger {
 	return l
 }
 
-func (b *Booter) createDaemons(ctx context.Context, cfgMap map[string]any, options *booterOption, l *zerolog.Logger) error {
+func (b *Booter) createDaemons() error {
 	b.daemonsMap = make(map[DaemonType]*daemonInfo, len(b.daemonTypes))
+	for _, daemonType := range b.daemonTypes {
+		d := b.pluginRegistry.Create[Daemon](daemonType)
+		if reflects.IsNil(d) {
+			return errs.Errorf("nil daemon: %s", daemonType)
+		}
+		b.daemonsMap[daemonType] = &daemonInfo{
+			d:    d,
+			done: make(chan struct{}),
+		}
+	}
+	return nil
+}
+
+func (b *Booter) configureDaemons(ctx context.Context, cfgMap map[string]any, options *booterOption, l *zerolog.Logger) error {
 	for _, daemonType := range b.daemonTypes {
 		select {
 		case <-ctx.Done():
@@ -281,29 +252,53 @@ func (b *Booter) createDaemons(ctx context.Context, cfgMap map[string]any, optio
 		default:
 		}
 
-		var d Daemon
-		cfg := cfgMap[string(daemonType)]
-		if reflects.IsNil(cfg) {
-			d = b.pluginRegistry.Create[Daemon](daemonType)
-		} else {
-			d = b.pluginRegistry.CreateWithCfg[Daemon](daemonType, reflect.ValueOf(cfg).Elem().Interface())
-		}
-		if reflects.IsNil(d) {
-			return errs.Errorf("nil daemon: %s", daemonType)
-		}
-
-		b.daemonsMap[daemonType] = &daemonInfo{
-			d:    d,
-			done: make(chan struct{}),
+		di := b.daemonsMap[daemonType]
+		if cfg := cfgMap[string(daemonType)]; !reflects.IsNil(cfg) {
+			b.pluginRegistry.SetCfg(daemonType, di.d, reflect.ValueOf(cfg).Elem().Interface())
 		}
 
 		dctx := l.With().Str("daemon", string(daemonType)).Logger().WithContext(ctx)
-		onCreated := options.onCreated[daemonType]
-		if onCreated != nil {
-			onCreated(dctx, d)
+		if onCreated := options.onCreated[daemonType]; onCreated != nil {
+			onCreated(dctx, di.d)
 		}
 	}
 	return nil
+}
+
+func (b *Booter) collectAdditionalCfgs() []AdditionalCfg {
+	seen := make(map[string]struct{}, len(b.additionalCfgKeys))
+	cfgs := make([]AdditionalCfg, 0, len(b.additionalCfgKeys))
+
+	for _, key := range b.additionalCfgKeys {
+		seen[key] = struct{}{}
+		cfgs = append(cfgs, b.additionalCfgMap[key])
+	}
+
+	for _, daemonType := range b.daemonTypes {
+		di := b.daemonsMap[daemonType]
+		if di == nil {
+			continue
+		}
+		provider, ok := di.d.(AdditionalCfgProvider)
+		if !ok {
+			continue
+		}
+		for _, ac := range provider.AdditionalCfgs() {
+			if ac.name == "" || ac.ptr == nil || ac.clone == nil {
+				panic("invalid additional cfg: use boot.NewAdditionalCfg")
+			}
+			if slices.Contains(b.daemonTypes, DaemonType(ac.name)) {
+				panic("cfg name conflict with daemon: " + ac.name)
+			}
+			if _, dup := seen[ac.name]; dup {
+				panic("duplicate additional cfg name: " + ac.name)
+			}
+			seen[ac.name] = struct{}{}
+			cfgs = append(cfgs, ac)
+		}
+	}
+
+	return cfgs
 }
 
 func (b *Booter) initDaemons(ctx context.Context, l *zerolog.Logger) error {
@@ -577,10 +572,6 @@ func Reg[C any](typ DaemonType, creator plugin.Creator[Daemon], cfgCreator plugi
 
 func RegCfg[C any](name string, cfg *C) *Booter {
 	return defaultBooter.RegCfg(name, cfg)
-}
-
-func RegCfgProvider(p AdditionalCfgProvider) *Booter {
-	return defaultBooter.RegCfgProvider(p)
 }
 
 func Boot(ctx context.Context, opt ...Option) error {

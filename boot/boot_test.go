@@ -240,110 +240,102 @@ func TestRegCfg(t *testing.T) {
 	}
 }
 
-func TestRegCfgProvider(t *testing.T) {
-	p1 := &sliceProvider{}
-	p2 := &sliceProvider{}
-
-	tests := []struct {
-		name      string
-		reg       func(b *Booter)
-		wantPanic bool
-		wantLen   int
-	}{
-		{
-			name:      "nil panics",
-			reg:       func(b *Booter) { b.RegCfgProvider(nil) },
-			wantPanic: true,
-		},
-		{
-			name:      "typed nil panics",
-			reg:       func(b *Booter) { b.RegCfgProvider((*sliceProvider)(nil)) },
-			wantPanic: true,
-		},
-		{
-			name:    "same pointer deduped",
-			reg:     func(b *Booter) { b.RegCfgProvider(p1); b.RegCfgProvider(p1) },
-			wantLen: 1,
-		},
-		{
-			name:    "distinct pointers kept",
-			reg:     func(b *Booter) { b.RegCfgProvider(p1); b.RegCfgProvider(p2) },
-			wantLen: 2,
-		},
-		{
-			// 值类型不可比较时会跳过 dedupe, 两次都保留
-			name:    "non-comparable kept",
-			reg:     func(b *Booter) { b.RegCfgProvider(sliceProvider{}); b.RegCfgProvider(sliceProvider{}) },
-			wantLen: 2,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			b := New()
-			if tc.wantPanic {
-				assert.Panics(t, func() { tc.reg(b) })
-				return
-			}
-			tc.reg(b)
-			assert.Len(t, b.additionalCfgProviders, tc.wantLen)
-		})
-	}
+// providerDaemon 以 daemon 身份提供额外配置, 覆盖 collectAdditionalCfgs 的 provider 分支
+type providerDaemon struct {
+	plainDaemon
+	cfgs []AdditionalCfg
 }
+
+func (d *providerDaemon) AdditionalCfgs() []AdditionalCfg { return d.cfgs }
 
 func TestCollectAdditionalCfgs(t *testing.T) {
 	tests := []struct {
 		name      string
 		prepare   func(b *Booter)
+		create    bool
 		wantPanic bool
 		wantNames []string
 	}{
 		{
-			name: "empty",
+			name:   "empty",
+			create: true,
 		},
 		{
 			name:      "keys only keeps order",
 			prepare:   func(b *Booter) { b.RegCfg("c1", &testDaemonCfg{}); b.RegCfg("c2", &testDaemonCfg{}) },
+			create:    true,
 			wantNames: []string{"c1", "c2"},
 		},
 		{
-			name: "provider cfgs append after keys",
+			name: "daemon provider cfgs append after keys",
 			prepare: func(b *Booter) {
 				b.RegCfg("c1", &testDaemonCfg{})
-				b.RegCfgProvider(sliceProvider{
-					NewAdditionalCfg("p1", &testDaemonCfg{}),
-					NewAdditionalCfg("p2", &testDaemonCfg{}),
-				})
+				b.Reg[any]("d1", func() Daemon {
+					return &providerDaemon{cfgs: []AdditionalCfg{
+						NewAdditionalCfg("p1", &testDaemonCfg{}),
+						NewAdditionalCfg("p2", &testDaemonCfg{}),
+					}}
+				}, nil)
 			},
+			create:    true,
 			wantNames: []string{"c1", "p1", "p2"},
 		},
 		{
-			name:      "invalid cfg panics",
-			prepare:   func(b *Booter) { b.RegCfgProvider(sliceProvider{{}}) },
+			name: "daemon without provider is skipped",
+			prepare: func(b *Booter) {
+				b.Reg[any]("d1", func() Daemon { return &plainDaemon{} }, nil)
+			},
+			create: true,
+		},
+		{
+			// 前置条件: 必须先 createDaemons, 否则 daemon 提供的 cfg 会被静默跳过
+			name: "daemons not created skips provider cfg",
+			prepare: func(b *Booter) {
+				b.Reg[any]("d1", func() Daemon {
+					return &providerDaemon{cfgs: []AdditionalCfg{NewAdditionalCfg("p1", &testDaemonCfg{})}}
+				}, nil)
+			},
+		},
+		{
+			name: "invalid cfg panics",
+			prepare: func(b *Booter) {
+				b.Reg[any]("d1", func() Daemon { return &providerDaemon{cfgs: []AdditionalCfg{{}}} }, nil)
+			},
+			create:    true,
 			wantPanic: true,
 		},
 		{
 			name: "daemon conflict panics",
 			prepare: func(b *Booter) {
-				b.Reg[testDaemonCfg]("d1", func() Daemon { return &testDaemon{} }, nil)
-				b.RegCfgProvider(sliceProvider{NewAdditionalCfg("d1", &testDaemonCfg{})})
+				b.Reg[any]("d1", func() Daemon {
+					return &providerDaemon{cfgs: []AdditionalCfg{NewAdditionalCfg("d1", &testDaemonCfg{})}}
+				}, nil)
 			},
+			create:    true,
 			wantPanic: true,
 		},
 		{
 			name: "duplicate with registered cfg panics",
 			prepare: func(b *Booter) {
 				b.RegCfg("c1", &testDaemonCfg{})
-				b.RegCfgProvider(sliceProvider{NewAdditionalCfg("c1", &testDaemonCfg{})})
+				b.Reg[any]("d1", func() Daemon {
+					return &providerDaemon{cfgs: []AdditionalCfg{NewAdditionalCfg("c1", &testDaemonCfg{})}}
+				}, nil)
 			},
+			create:    true,
 			wantPanic: true,
 		},
 		{
-			name: "duplicate between providers panics",
+			name: "duplicate between daemons panics",
 			prepare: func(b *Booter) {
-				b.RegCfgProvider(sliceProvider{NewAdditionalCfg("c1", &testDaemonCfg{})})
-				b.RegCfgProvider(sliceProvider{NewAdditionalCfg("c1", &testDaemonCfg{})})
+				b.Reg[any]("d1", func() Daemon {
+					return &providerDaemon{cfgs: []AdditionalCfg{NewAdditionalCfg("c1", &testDaemonCfg{})}}
+				}, nil)
+				b.Reg[any]("d2", func() Daemon {
+					return &providerDaemon{cfgs: []AdditionalCfg{NewAdditionalCfg("c1", &testDaemonCfg{})}}
+				}, nil)
 			},
+			create:    true,
 			wantPanic: true,
 		},
 	}
@@ -353,6 +345,9 @@ func TestCollectAdditionalCfgs(t *testing.T) {
 			b := New()
 			if tc.prepare != nil {
 				tc.prepare(b)
+			}
+			if tc.create {
+				require.NoError(t, b.createDaemons())
 			}
 
 			if tc.wantPanic {
@@ -421,6 +416,7 @@ func TestBuildCfgMap(t *testing.T) {
 		name      string
 		prepare   func(b *Booter)
 		clone     bool
+		wantPanic bool
 		wantKeys  []string
 		wantClone bool
 	}{
@@ -452,6 +448,18 @@ func TestBuildCfgMap(t *testing.T) {
 			wantKeys:  []string{"log", "c1"},
 			wantClone: true,
 		},
+		{
+			name: "daemon type equals logger cfg key panics",
+			prepare: func(b *Booter) {
+				b.Reg[any]("log", func() Daemon { return &plainDaemon{} }, nil)
+			},
+			wantPanic: true,
+		},
+		{
+			name:      "additional cfg equals logger cfg key panics",
+			prepare:   func(b *Booter) { b.RegCfg("log", &testDaemonCfg{}) },
+			wantPanic: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -461,6 +469,11 @@ func TestBuildCfgMap(t *testing.T) {
 				tc.prepare(b)
 			}
 			opts := createOptions(nopLoggerOpt())
+
+			if tc.wantPanic {
+				assert.Panics(t, func() { b.buildCfgMap(&opts, b.collectAdditionalCfgs(), tc.clone) })
+				return
+			}
 
 			cfgMap, cfgKeys := b.buildCfgMap(&opts, b.collectAdditionalCfgs(), tc.clone)
 			assert.Equal(t, tc.wantKeys, cfgKeys)
@@ -1107,33 +1120,19 @@ func TestBuildLogger(t *testing.T) {
 
 func TestCreateDaemons(t *testing.T) {
 	tests := []struct {
-		name       string
-		prepare    func(b *Booter)
-		cancelCtx  bool
-		opts       []Option
-		wantErr    string
-		wantCfgNum int
-		wantCalled bool
+		name    string
+		prepare func(b *Booter)
+		wantErr string
+		wantLen int
 	}{
+		{name: "empty"},
 		{
-			name:      "canceled ctx",
-			prepare:   func(b *Booter) { b.Reg[any]("d1", func() Daemon { return &plainDaemon{} }, nil) },
-			cancelCtx: true,
-			wantErr:   "context canceled",
-		},
-		{
-			name:       "daemon without cfg",
-			prepare:    func(b *Booter) { b.Reg[any]("d1", func() Daemon { return &plainDaemon{} }, nil) },
-			wantCalled: true,
-		},
-		{
-			name: "daemon with cfg",
+			name: "creates every daemon",
 			prepare: func(b *Booter) {
-				b.Reg[testDaemonCfg]("d1", func() Daemon { return &testDaemon{} }, func() testDaemonCfg {
-					return testDaemonCfg{Num: 9}
-				})
+				b.Reg[any]("d1", func() Daemon { return &plainDaemon{} }, nil)
+				b.Reg[any]("d2", func() Daemon { return &testDaemon{} }, nil)
 			},
-			wantCfgNum: 9,
+			wantLen: 2,
 		},
 		{
 			name:    "nil daemon errors",
@@ -1145,18 +1144,67 @@ func TestCreateDaemons(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			b := New()
+			if tc.prepare != nil {
+				tc.prepare(b)
+			}
+
+			err := b.createDaemons()
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Len(t, b.daemonsMap, tc.wantLen)
+		})
+	}
+}
+
+func TestConfigureDaemons(t *testing.T) {
+	tests := []struct {
+		name       string
+		prepare    func(b *Booter)
+		cancelCtx  bool
+		wantErr    string
+		wantCfgNum int
+	}{
+		{
+			name:      "canceled ctx",
+			prepare:   func(b *Booter) { b.Reg[any]("d1", func() Daemon { return &plainDaemon{} }, nil) },
+			cancelCtx: true,
+			wantErr:   "context canceled",
+		},
+		{
+			name:    "daemon without cfg",
+			prepare: func(b *Booter) { b.Reg[any]("d1", func() Daemon { return &plainDaemon{} }, nil) },
+		},
+		{
+			name: "daemon with cfg",
+			prepare: func(b *Booter) {
+				b.Reg[testDaemonCfg]("d1", func() Daemon { return &testDaemon{} }, func() testDaemonCfg {
+					return testDaemonCfg{Num: 9}
+				})
+			},
+			wantCfgNum: 9,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			b := New()
 			tc.prepare(b)
+			require.NoError(t, b.createDaemons())
 
 			l := zerolog.Nop()
-			opts := createOptions(tc.opts...)
+			opts := createOptions(nopLoggerOpt())
 			ctx, cancel := context.WithCancelCause(context.Background())
 			defer cancel(nil)
 			if tc.cancelCtx {
 				cancel(errBoom)
 			}
 
-			cfgMap, _ := b.buildCfgMap(&opts, b.collectAdditionalCfgs(), false)
-			err := b.createDaemons(ctx, cfgMap, &opts, &l)
+			cfgMap, _ := b.buildCfgMap(&opts, nil, false)
+			err := b.configureDaemons(ctx, cfgMap, &opts, &l)
 
 			if tc.wantErr != "" {
 				require.Error(t, err)
@@ -1164,14 +1212,10 @@ func TestCreateDaemons(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			require.Contains(t, b.daemonsMap, DaemonType("d1"))
 
-			d := b.daemonsMap["d1"].d
 			if tc.wantCfgNum != 0 {
+				d := b.daemonsMap["d1"].d
 				assert.Equal(t, tc.wantCfgNum, d.(*testDaemon).cfg.Num)
-			}
-			if tc.wantCalled {
-				assert.IsType(t, &plainDaemon{}, d)
 			}
 		})
 	}
@@ -1179,13 +1223,14 @@ func TestCreateDaemons(t *testing.T) {
 	t.Run("onCreated is invoked", func(t *testing.T) {
 		b := New()
 		b.Reg[any]("d1", func() Daemon { return &plainDaemon{} }, nil)
+		require.NoError(t, b.createDaemons())
 
 		var called bool
-		opts := createOptions(OnCreated("d1", func(context.Context, Daemon) { called = true }))
 		l := zerolog.Nop()
+		opts := createOptions(OnCreated("d1", func(context.Context, Daemon) { called = true }))
 
 		cfgMap, _ := b.buildCfgMap(&opts, nil, false)
-		require.NoError(t, b.createDaemons(context.Background(), cfgMap, &opts, &l))
+		require.NoError(t, b.configureDaemons(context.Background(), cfgMap, &opts, &l))
 		assert.True(t, called)
 	})
 }
@@ -1514,6 +1559,41 @@ func TestBoot(t *testing.T) {
 			}
 		})
 	}
+	t.Run("configureDaemons non-signal error is wrapped", func(t *testing.T) {
+		withArgs(t, "prog")
+
+		old := watchSignals
+		watchSignals = stubWatch(func(_ context.Context, cancel context.CancelCauseFunc) {
+			cancel(errBoom) // 非信号取消
+		})
+		defer func() { watchSignals = old }()
+
+		b := New()
+		b.Reg[any]("d1", func() Daemon { return &plainDaemon{} }, nil)
+
+		err := b.Boot(t.Context(), nopLoggerOpt())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "create daemons failed")
+	})
+
+	t.Run("signaled between init and run returns nil", func(t *testing.T) {
+		withArgs(t, "prog")
+
+		ready := make(chan context.CancelCauseFunc, 1)
+		old := watchSignals
+		watchSignals = stubWatch(func(_ context.Context, cancel context.CancelCauseFunc) { ready <- cancel })
+		defer func() { watchSignals = old }()
+
+		b := New()
+		b.Reg[any]("d1", func() Daemon {
+			return &testDaemon{initFn: func(context.Context) error {
+				(<-ready)(signalError{syscall.SIGTERM})
+				return nil
+			}}
+		}, nil)
+
+		require.NoError(t, b.Boot(t.Context(), nopLoggerOpt()))
+	})
 }
 
 func stubWatch(fn func(context.Context, context.CancelCauseFunc)) func(context.Context, context.CancelCauseFunc) func() {
@@ -1540,7 +1620,6 @@ func TestPackageLevelWrappers(t *testing.T) {
 		return &plainDaemon{runFn: func(context.Context) error { return errBoom }}
 	}, nil)
 	RegCfg("pkgtestcfg", &loadCfg{})
-	RegCfgProvider(sliceProvider{NewAdditionalCfg("pkgtestcfg2", &loadCfg{})})
 
 	assert.Contains(t, defaultBooter.daemonTypes, typ)
 	assert.Contains(t, defaultBooter.additionalCfgKeys, "pkgtestcfg")

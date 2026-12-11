@@ -3,13 +3,16 @@ package svcd
 import (
 	"context"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/donkeywon/golib/boot"
 	"github.com/donkeywon/golib/errs"
 	"github.com/donkeywon/golib/plugin"
 	"github.com/donkeywon/golib/util/reflects"
+	"github.com/rs/zerolog"
 )
 
 const DaemonTypeSvcd boot.DaemonType = "svcd"
@@ -20,62 +23,146 @@ type Name string
 
 const initSize = 64
 
-var defaultSvcd = newSvcd()
+var defaultRegistry = NewRegistry()
 
-var _ boot.AdditionalCfgProvider = (*Svcd)(nil)
+var (
+	_ boot.Daemon                = (*Svcd)(nil)
+	_ boot.AdditionalCfgProvider = (*Svcd)(nil)
+)
+
+type cfgAndSetterCreator func() (boot.AdditionalCfg, func(Svc))
+
+type Registry struct {
+	fqns        []string
+	creators    map[string]plugin.Creator[Svc]
+	cfgCreators map[string]cfgAndSetterCreator
+	version     uint64
+}
+
+func NewRegistry() *Registry {
+	return &Registry{
+		fqns:        make([]string, 0, initSize),
+		creators:    make(map[string]plugin.Creator[Svc], initSize),
+		cfgCreators: make(map[string]cfgAndSetterCreator, initSize),
+	}
+}
+
+func DefaultRegistry() *Registry {
+	return defaultRegistry
+}
+
+func (r *Registry) Clone() *Registry {
+	return &Registry{
+		fqns:        slices.Clone(r.fqns),
+		creators:    maps.Clone(r.creators),
+		cfgCreators: maps.Clone(r.cfgCreators),
+		version:     r.version,
+	}
+}
+
+func (r *Registry) Reg[C any](ns Namespace, m Module, n Name, creator plugin.Creator[Svc], cfgCreator plugin.CfgCreator[C]) {
+	validate(ns, m, n, creator, cfgCreator)
+
+	fqn := buildFQN(ns, m, n)
+	if _, exists := r.creators[fqn]; !exists {
+		r.fqns = append(r.fqns, fqn)
+	}
+	r.creators[fqn] = creator
+
+	if cfgCreator != nil {
+		r.cfgCreators[fqn] = func() (boot.AdditionalCfg, func(Svc)) {
+			cfg := cfgCreator()
+			cfgPtr := &cfg
+			return boot.NewAdditionalCfg(fqn, cfgPtr), func(ins Svc) {
+				plugin.SetCfg(ins, *cfgPtr)
+			}
+		}
+	} else {
+		delete(r.cfgCreators, fqn)
+	}
+
+	r.version++
+}
 
 type Svcd struct {
 	cfg Cfg
+	reg *Registry
 
-	svcFQNs        []string
-	svcCreatorsMap map[string]plugin.Creator[Svc]
-	svcMap         map[string]Svc
-	svcCfgs        map[string]boot.AdditionalCfg
-	svcCfgSetters  map[string]func(s Svc)
+	svcMap     map[string]Svc
+	cfgSetters map[string]func(Svc)
+
+	cachedCfgs []boot.AdditionalCfg
+	cachedVer  uint64
 }
 
-func Default() boot.Daemon {
-	return defaultSvcd
+func New() boot.Daemon {
+	return NewWithRegistry(defaultRegistry)
 }
 
-func newSvcd() *Svcd {
+func NewWithRegistry(reg *Registry) *Svcd {
+	if reg == nil {
+		panic("nil svcd registry")
+	}
 	return &Svcd{
-		svcFQNs:        make([]string, 0, initSize),
-		svcCreatorsMap: make(map[string]plugin.Creator[Svc], initSize),
-		svcMap:         make(map[string]Svc, initSize),
-		svcCfgs:        make(map[string]boot.AdditionalCfg, initSize),
-		svcCfgSetters:  make(map[string]func(s Svc), initSize),
+		reg: reg,
 	}
 }
 
 func (s *Svcd) AdditionalCfgs() []boot.AdditionalCfg {
-	cfgs := make([]boot.AdditionalCfg, 0, len(s.svcCfgs))
-	for _, fqn := range s.svcFQNs {
-		if cfg, ok := s.svcCfgs[fqn]; ok {
-			cfgs = append(cfgs, cfg)
-		}
+	if s.cfgSetters != nil && s.cachedVer == s.reg.version {
+		return slices.Clone(s.cachedCfgs)
 	}
-	return cfgs
+
+	s.cfgSetters = make(map[string]func(Svc), len(s.reg.cfgCreators))
+	cfgs := make([]boot.AdditionalCfg, 0, len(s.reg.cfgCreators))
+	for _, fqn := range s.reg.fqns {
+		factory, ok := s.reg.cfgCreators[fqn]
+		if !ok {
+			continue
+		}
+		ac, setter := factory()
+		s.cfgSetters[fqn] = setter
+		cfgs = append(cfgs, ac)
+	}
+
+	s.cachedCfgs, s.cachedVer = cfgs, s.reg.version
+	return slices.Clone(cfgs)
+}
+
+func (s *Svcd) WithRegistry(reg *Registry) *Svcd {
+	s.reg = reg
+	s.cfgSetters, s.cachedCfgs, s.cachedVer = nil, nil, 0
+	return s
 }
 
 func (s *Svcd) Init(ctx context.Context) error {
-	for _, fqn := range s.svcFQNs {
-		creator := s.svcCreatorsMap[fqn]
+	l := zerolog.Ctx(ctx)
+	s.svcMap = make(map[string]Svc, len(s.reg.fqns))
+
+	useCached := s.cfgSetters != nil && s.cachedVer == s.reg.version
+	for _, fqn := range s.reg.fqns {
+		creator := s.reg.creators[fqn]
 
 		ins := creator()
 		if reflects.IsNil(ins) {
 			return errs.Errorf("nil svc: %s", fqn)
 		}
 
-		s.svcMap[fqn] = ins
-		if setter, hasCfg := s.svcCfgSetters[fqn]; hasCfg {
-			setter(ins)
+		if useCached {
+			if setter, hasCfg := s.cfgSetters[fqn]; hasCfg {
+				setter(ins)
+			}
+		} else if factory, hasCfg := s.reg.cfgCreators[fqn]; hasCfg {
+			_, defaultSetter := factory()
+			defaultSetter(ins)
 		}
 
-		err := ins.Init(ctx)
-		if err != nil {
+		sctx := l.With().Str("svc", fqn).Logger().WithContext(ctx)
+		if err := ins.Init(sctx); err != nil {
 			return errs.Wrapf(err, "init svc failed: %s", fqn)
 		}
+
+		s.svcMap[fqn] = ins
 	}
 
 	return nil
@@ -105,36 +192,16 @@ func (s *Svcd) Get[S Svc](ns Namespace, m Module, n Name) S {
 	return svcIns
 }
 
-func (s *Svcd) Reg[C any](ns Namespace, m Module, n Name, creator plugin.Creator[Svc], cfgCreator plugin.CfgCreator[C]) {
-	validate(ns, m, n, creator, cfgCreator)
-
-	fqn := buildFQN(ns, m, n)
-	if _, exists := s.svcCreatorsMap[fqn]; !exists {
-		s.svcFQNs = append(s.svcFQNs, fqn)
-	}
-	s.svcCreatorsMap[fqn] = creator
-
-	if cfgCreator != nil {
-		cfg := cfgCreator()
-		cfgPtr := &cfg
-		s.svcCfgs[fqn] = boot.NewAdditionalCfg(fqn, cfgPtr)
-		s.svcCfgSetters[fqn] = func(ins Svc) { plugin.SetCfg(ins, *cfgPtr) }
-	} else {
-		delete(s.svcCfgs, fqn)
-		delete(s.svcCfgSetters, fqn)
-	}
-}
-
-func Get[S Svc](ns Namespace, m Module, n Name) S {
-	return defaultSvcd.Get[S](ns, m, n)
+func Get[S Svc](ctx context.Context, ns Namespace, m Module, n Name) S {
+	return boot.FromCtx(ctx).Get[*Svcd](DaemonTypeSvcd).Get[S](ns, m, n)
 }
 
 func Reg[C any](ns Namespace, m Module, n Name, creator plugin.Creator[Svc], cfgCreator plugin.CfgCreator[C]) {
-	defaultSvcd.Reg[C](ns, m, n, creator, cfgCreator)
+	defaultRegistry.Reg[C](ns, m, n, creator, cfgCreator)
 }
 
 func buildFQN(ns Namespace, m Module, n Name) string {
-	return fmt.Sprintf("%s.%s.%s", ns, m, n)
+	return string(ns) + "." + string(m) + "." + string(n)
 }
 
 func validate[C any](ns Namespace, m Module, n Name, creator plugin.Creator[Svc], cfgCreator plugin.CfgCreator[C]) {
