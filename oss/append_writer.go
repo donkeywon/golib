@@ -30,6 +30,9 @@ func NewAppendWriter(ctx context.Context, cfg Cfg) *AppendWriter {
 	}
 	w.ctx, w.cancel = context.WithCancel(ctx)
 	w.offset = cfg.Offset
+	if w.offset > 0 {
+		w.blobCreated = true
+	}
 	return w
 }
 

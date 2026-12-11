@@ -1,8 +1,9 @@
 package dbp
 
 import (
-	"encoding/json/v2"
 	"time"
+
+	"github.com/donkeywon/golib/util/jsons"
 )
 
 const (
@@ -22,13 +23,13 @@ type PoolCfg struct {
 }
 
 func (pc *PoolCfg) UnmarshalFlag(value string) error {
-	return json.Unmarshal([]byte(value), pc)
+	return jsons.Unmarshal([]byte(value), pc)
 }
 
 func (pc PoolCfg) MarshalFlag() (string, error) {
 	redacted := pc
 	redacted.DSN = "***"
-	bs, err := json.Marshal(&redacted)
+	bs, err := jsons.Marshal(&redacted)
 	if err != nil {
 		return "", err
 	}

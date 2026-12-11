@@ -80,8 +80,15 @@ type initializer interface {
 	Init(context.Context) error
 }
 
-func (r *raftd) Init(ctx context.Context) error {
-	var err error
+func (r *raftd) Init(ctx context.Context) (err error) {
+	defer func() {
+		if err != nil {
+			if closeErr := r.close(); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
+			r.r = nil
+		}
+	}()
 
 	err = v.StructCtx(ctx, &r.cfg)
 	if err != nil {
@@ -111,10 +118,17 @@ func (r *raftd) Init(ctx context.Context) error {
 		}
 	}
 
-	r.r, r.closers, err = newRaft(&r.cfg, r.fsm, r.buildLogger())
+	logger, logCloser := r.buildLogger()
+	if logCloser != nil {
+		r.closers = append(r.closers, logCloser)
+	}
+
+	var raftClosers []io.Closer
+	r.r, raftClosers, err = newRaft(&r.cfg, r.fsm, logger)
 	if err != nil {
 		return errs.Wrap(err, "failed to init raft node")
 	}
+	r.closers = append(r.closers, raftClosers...)
 
 	r.l.Info().Uint64("last", r.r.LastIndex()).Uint64("applied", r.r.AppliedIndex()).Uint64("commit", r.r.CommitIndex()).Msg("raft log index")
 
@@ -144,6 +158,75 @@ func (r *raftd) Init(ctx context.Context) error {
 	return r.waitLeader(ctx)
 }
 
+func (r *raftd) Run(ctx context.Context) error {
+	r.ob = raft.NewObserver(r.obCh, false, nil)
+	r.r.RegisterObserver(r.ob)
+
+	wg := sync.WaitGroup{}
+	wg.Go(func() {
+		r.observe(ctx)
+	})
+
+	<-ctx.Done()
+
+	r.r.DeregisterObserver(r.ob)
+	allErr := []error{ctx.Err()}
+	if err := r.shutdown(); err != nil {
+		allErr = append(allErr, err)
+	}
+	wg.Wait()
+	if err := r.closeClosers(); err != nil {
+		allErr = append(allErr, err)
+	}
+	return errors.Join(allErr...)
+}
+
+func (r *raftd) shutdown() error {
+	if r.r == nil {
+		return nil
+	}
+	if err := r.r.Shutdown().Error(); err != nil {
+		return errs.Wrap(err, "shutdown raft failed")
+	}
+	return nil
+}
+
+func (r *raftd) closeClosers() error {
+	if len(r.closers) == 0 {
+		return nil
+	}
+	allErr := make([]error, 0, len(r.closers))
+	for _, c := range slices.Backward(r.closers) {
+		if err := c.Close(); err != nil {
+			allErr = append(allErr, err)
+		}
+	}
+	r.closers = nil
+	return errors.Join(allErr...)
+}
+
+func (r *raftd) close() error {
+	return errors.Join(r.shutdown(), r.closeClosers())
+}
+
+func (r *raftd) buildLogger() (io.Writer, io.Closer) {
+	if strings.EqualFold(r.cfg.LogFilepath, "stdout") {
+		return os.Stdout, nil
+	}
+	if strings.EqualFold(r.cfg.LogFilepath, "stderr") {
+		return os.Stderr, nil
+	}
+	tj := &timberjack.Logger{
+		Filename:    r.cfg.LogFilepath,
+		MaxSize:     r.cfg.LogMaxFileSize,
+		MaxAge:      r.cfg.LogMaxAge,
+		MaxBackups:  r.cfg.LogMaxBackups,
+		LocalTime:   true,
+		Compression: r.cfg.LogCompression,
+	}
+	return tj, tj
+}
+
 func (r *raftd) waitLeader(ctx context.Context) error {
 	t := time.NewTimer(0)
 	defer t.Stop()
@@ -162,31 +245,6 @@ func (r *raftd) waitLeader(ctx context.Context) error {
 			r.l.Info().Msg("waiting raft leader")
 		}
 	}
-}
-
-func (r *raftd) Run(ctx context.Context) error {
-	r.ob = raft.NewObserver(r.obCh, false, nil)
-	r.r.RegisterObserver(r.ob)
-
-	wg := sync.WaitGroup{}
-	wg.Go(func() {
-		r.observe(ctx)
-	})
-
-	<-ctx.Done()
-
-	allErr := []error{ctx.Err()}
-	if err := r.r.Shutdown().Error(); err != nil {
-		allErr = append(allErr, errs.Wrap(err, "shutdown raft failed"))
-	}
-	wg.Wait()
-
-	for _, c := range r.closers {
-		if err := c.Close(); err != nil {
-			allErr = append(allErr, err)
-		}
-	}
-	return errors.Join(allErr...)
 }
 
 func (r *raftd) SetCfg(cfg Cfg) {
@@ -381,23 +439,6 @@ func (r *raftd) Snapshot() error {
 	return nil
 }
 
-func (r *raftd) buildLogger() io.Writer {
-	if strings.ToLower(r.cfg.LogFilepath) == "stdout" {
-		return os.Stdout
-	}
-	if strings.ToLower(r.cfg.LogFilepath) == "stderr" {
-		return os.Stderr
-	}
-	return &timberjack.Logger{
-		Filename:    r.cfg.LogFilepath,
-		MaxSize:     r.cfg.LogMaxFileSize,
-		MaxAge:      r.cfg.LogMaxAge,
-		MaxBackups:  r.cfg.LogMaxBackups,
-		LocalTime:   true,
-		Compression: r.cfg.LogCompression,
-	}
-}
-
 func (r *raftd) observe(ctx context.Context) {
 	for {
 		select {
@@ -531,9 +572,10 @@ func newRaft(cfg *Cfg, fsm raft.FSM, logger io.Writer) (r *raft.Raft, closers []
 		if err == nil || r != nil {
 			return
 		}
-		for _, c := range closers {
-			c.Close()
+		for _, c := range slices.Backward(closers) {
+			_ = c.Close()
 		}
+		closers = nil
 	}()
 
 	resolvedAdvertiseAddr, err := net.ResolveTCPAddr("tcp", cfg.AdvertiseAddr)

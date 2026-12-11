@@ -98,7 +98,8 @@ func TestNewAppendWriter(t *testing.T) {
 			require.Equal(t, tt.wantOffst, w.Offset())
 			require.Equal(t, 1, w.cfg.Retry)
 			require.Equal(t, 60*time.Second, w.cfg.Timeout)
-			require.False(t, w.blobCreated)
+			// offset > 0 表示 blob 已经存在, 构造时就要跳过 CreateAppendBlob
+			require.Equal(t, tt.offset > 0, w.blobCreated)
 		})
 	}
 }
@@ -139,6 +140,15 @@ func TestAppendWriterWrite(t *testing.T) {
 			payload:     []byte("hello"),
 			wantOffset:  5,
 			wantCreates: 1,
+			wantAppends: 1,
+		},
+		{
+			// offset > 0 说明 blob 已存在, 不能再 create
+			name:        "blob with offset skips create",
+			blob:        true,
+			offset:      5,
+			payload:     []byte("hello"),
+			wantOffset:  10,
 			wantAppends: 1,
 		},
 		{

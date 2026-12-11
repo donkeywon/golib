@@ -12,10 +12,6 @@ import (
 	"github.com/donkeywon/golib/util/reflects"
 )
 
-func init() {
-	boot.RegCfgProvider(defaultSvcd)
-}
-
 const DaemonTypeSvcd boot.DaemonType = "svcd"
 
 type Namespace string
@@ -71,14 +67,14 @@ func (s *Svcd) Init(ctx context.Context) error {
 			return errs.Errorf("nil svc: %s", fqn)
 		}
 
-		err := ins.Init(ctx)
-		if err != nil {
-			return errs.Wrapf(err, "init svc failed: %s", fqn)
-		}
-
 		s.svcMap[fqn] = ins
 		if setter, hasCfg := s.svcCfgSetters[fqn]; hasCfg {
 			setter(ins)
+		}
+
+		err := ins.Init(ctx)
+		if err != nil {
+			return errs.Wrapf(err, "init svc failed: %s", fqn)
 		}
 	}
 

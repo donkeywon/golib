@@ -1,11 +1,11 @@
 package errs
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"strconv"
 	"strings"
-	"unsafe"
 )
 
 const (
@@ -51,6 +51,24 @@ func writeIndent(w io.Writer, indent string, indentCount int, s string) {
 			}
 		}
 		_, _ = io.WriteString(w, line)
+	}
+}
+
+func writeIndentBytes(w io.Writer, indent string, indentCount int, b []byte) {
+	if len(b) == 0 {
+		return
+	}
+	if indentCount <= 0 {
+		_, _ = w.Write(b)
+		return
+	}
+	for line := range bytes.Lines(b) {
+		if len(line) != 1 || line[0] != '\n' {
+			for range indentCount {
+				_, _ = io.WriteString(w, indent)
+			}
+		}
+		_, _ = w.Write(line)
 	}
 }
 
@@ -140,14 +158,17 @@ func errToStack(err error, w io.Writer, errsDepth, depth int) {
 
 			buf := getBuffer()
 			errToStack(e, buf, errsDepth+2, depth+1)
-			_, _ = io.WriteString(w, strings.TrimLeft(bytes2String(buf.Bytes()), " \n"))
+			trimmed := bytes.TrimLeft(buf.Bytes(), " \n")
+			if len(trimmed) > 0 {
+				_, _ = w.Write(trimmed)
+			}
 			buf.free()
 		}
 
 	case fmt.Formatter:
 		buf := getBuffer()
 		terr.Format(errFmtState{buf}, 'v')
-		writeIndent(w, _errsIndent, errsDepth, strings.TrimLeft(bytes2String(buf.Bytes()), " \n"))
+		writeIndentBytes(w, _errsIndent, errsDepth, bytes.TrimLeft(buf.Bytes(), " \n"))
 		buf.free()
 
 	case wrappedErr:
@@ -245,9 +266,4 @@ func panicToErr(p any, msg string, extraSkip int) error {
 			stack: callers(3 + extraSkip),
 		}
 	}
-}
-
-// for zero dep.
-func bytes2String(bs []byte) string {
-	return unsafe.String(unsafe.SliceData(bs), len(bs))
 }

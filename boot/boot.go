@@ -363,6 +363,10 @@ func (b *Booter) runDaemons(ctx context.Context, options *booterOption, l *zerol
 				dl.Info().Str("failed_daemon", string(de.daemon)).AnErr("error", e).Msg("daemon canceled caused by other daemon failed")
 				return
 			}
+			if cause != nil {
+				dl.Info().Err(cause).AnErr("error", e).Msg("daemon canceled")
+				return
+			}
 
 			if e == nil {
 				dl.Error().Msg("daemon done, should not happen")
@@ -370,13 +374,8 @@ func (b *Booter) runDaemons(ctx context.Context, options *booterOption, l *zerol
 				go b.stopDaemons(daemonDoneError{daemonType}, options.daemonStopTimeout)
 				return
 			}
-			if cause != nil {
-				allErr[i] = errs.Wrapf(cause, "daemon failed: %s", daemonType)
-				dl.Error().Err(cause).Msg("daemon failed")
-			} else {
-				allErr[i] = errs.Wrapf(e, "daemon failed: %s", daemonType)
-				dl.Error().Err(e).Msg("daemon failed")
-			}
+			allErr[i] = errs.Wrapf(e, "daemon failed: %s", daemonType)
+			dl.Error().Err(e).Msg("daemon failed")
 			go b.stopDaemons(daemonFailedError{daemonType}, options.daemonStopTimeout)
 		})
 	}
@@ -388,7 +387,13 @@ func (b *Booter) runDaemons(ctx context.Context, options *booterOption, l *zerol
 
 	wg.Wait()
 
-	return errors.Join(allErr...)
+	err := errors.Join(allErr...)
+	if err == nil && ctx.Err() != nil {
+		if signaled, _ := isSignaled(ctx); !signaled {
+			return context.Cause(ctx)
+		}
+	}
+	return err
 }
 
 func (b *Booter) stopDaemons(cause error, daemonStopTimeout time.Duration) {

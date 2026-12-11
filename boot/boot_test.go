@@ -1294,7 +1294,7 @@ func TestRunDaemons(t *testing.T) {
 			// e != nil 且 cause 是普通错误, 走 cause != nil 分支
 			runFns:  []func(context.Context) error{func(ctx context.Context) error { <-ctx.Done(); return errBoom }},
 			cancel:  func(cancel context.CancelCauseFunc) { cancel(errors.New("plain cause")) },
-			wantErr: []string{"daemon failed: d1", "plain cause"},
+			wantErr: []string{"plain cause"},
 		},
 		{
 			name:     "stopping skips start",
@@ -1378,13 +1378,15 @@ func TestBoot(t *testing.T) {
 		cancelUpfront          // Boot 一开始就发信号
 		cancelOnCreated        // createDaemons 成功后发信号
 		cancelAfterInit        // 启动完成后异步发信号
+		cancelExternal         // 启动完成后从外部 cancel Boot 的 ctx (非信号)
 	)
 
 	tests := []struct {
-		name     string
-		prepare  func(b *Booter) []Option
-		cancelAt int
-		wantErr  string
+		name      string
+		prepare   func(b *Booter) []Option
+		cancelAt  int
+		wantErr   string
+		wantErrIs error
 	}{
 		{
 			name: "createDaemons error is wrapped",
@@ -1438,11 +1440,26 @@ func TestBoot(t *testing.T) {
 			},
 			cancelAt: cancelAfterInit,
 		},
+		{
+			// 外部 cancel(非信号) 时 daemon 的 Run 会返回 nil, 不能当成 "daemon done"
+			name: "external cancel returns ctx error",
+			prepare: func(b *Booter) []Option {
+				b.Reg[any]("d1", func() Daemon {
+					return &plainDaemon{runFn: blockUntilDone}
+				}, nil)
+				return []Option{nopLoggerOpt()}
+			},
+			cancelAt:  cancelExternal,
+			wantErrIs: context.Canceled,
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			withArgs(t, "prog")
+
+			bootCtx, cancelBoot := context.WithCancel(t.Context())
+			defer cancelBoot()
 
 			ready := make(chan context.CancelCauseFunc, 1)
 			old := watchSignals
@@ -1469,19 +1486,29 @@ func TestBoot(t *testing.T) {
 					time.Sleep(50 * time.Millisecond) // initDaemons 是微秒级, 这里落在 runDaemons
 					cancel(signalError{syscall.SIGTERM})
 				}()
+			case cancelExternal:
+				go func() {
+					<-ready
+					time.Sleep(50 * time.Millisecond) // 等 daemon 真的跑起来
+					cancelBoot()
+				}()
 			}
 
 			done := make(chan error, 1)
-			go func() { done <- b.Boot(t.Context(), opts...) }()
+			go func() { done <- b.Boot(bootCtx, opts...) }()
 
 			select {
 			case err := <-done:
-				if tc.wantErr == "" {
+				switch {
+				case tc.wantErrIs != nil:
+					require.ErrorIs(t, err, tc.wantErrIs)
+					assert.NotContains(t, err.Error(), "daemon done, should not happen")
+				case tc.wantErr != "":
+					require.Error(t, err)
+					assert.Contains(t, err.Error(), tc.wantErr)
+				default:
 					require.NoError(t, err)
-					return
 				}
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tc.wantErr)
 			case <-time.After(5 * time.Second):
 				t.Fatal("Boot did not return")
 			}

@@ -8,7 +8,6 @@ import (
 	"net/http/pprof"
 	"net/netip"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/arl/statsviz"
@@ -19,6 +18,7 @@ import (
 	"github.com/google/gops/agent"
 	"github.com/maruel/panicparse/v2/stack/webstack"
 	"github.com/rs/zerolog"
+	"golang.org/x/time/rate"
 )
 
 const DaemonTypeProfd boot.DaemonType = "profd"
@@ -34,8 +34,7 @@ type profd struct {
 
 	cfg Cfg
 
-	prettystackMu       sync.Mutex
-	prettystackLastTime time.Time
+	prettystackLimiter *rate.Limiter
 
 	statsvizServer *statsviz.Server
 
@@ -43,7 +42,9 @@ type profd struct {
 }
 
 func New() boot.Daemon {
-	return &profd{}
+	return &profd{
+		prettystackLimiter: rate.NewLimiter(rate.Every(time.Second), 1),
+	}
 }
 
 func (p *profd) Init(ctx context.Context) error {
@@ -63,7 +64,7 @@ func (p *profd) Init(ctx context.Context) error {
 			return errs.Wrap(err, "init statsviz failed")
 		}
 		p.httpd.Handle(statsvizRoot+"/", p.midSecure(p.statsvizServer.Index()))
-		p.httpd.Handle(statsvizRoot+"/ws", p.midSecure(p.statsvizServer.Ws()))
+		p.httpd.Handle(statsvizRoot+"/ws", p.midSecure(noDeadline(p.statsvizServer.Ws())))
 	}
 
 	if p.cfg.EnableWebProf {
@@ -74,18 +75,14 @@ func (p *profd) Init(ctx context.Context) error {
 
 		p.httpd.Handle(prefix+"/debug/pprof/", p.midSecure(pprofIndex))
 		p.httpd.Handle(prefix+"/debug/pprof/cmdline", p.midSecure(pprof.Cmdline))
-		p.httpd.Handle(prefix+"/debug/pprof/profile", p.midSecure(pprof.Profile))
 		p.httpd.Handle(prefix+"/debug/pprof/symbol", p.midSecure(pprof.Symbol))
-		p.httpd.Handle(prefix+"/debug/pprof/trace", p.midSecure(pprof.Trace))
-		p.httpd.Handle(prefix+"/debug/pprof/allocs", p.midSecure(pprof.Handler("allocs").ServeHTTP))
-		p.httpd.Handle(prefix+"/debug/pprof/block", p.midSecure(pprof.Handler("block").ServeHTTP))
-		p.httpd.Handle(prefix+"/debug/pprof/goroutine", p.midSecure(pprof.Handler("goroutine").ServeHTTP))
-		p.httpd.Handle(prefix+"/debug/pprof/goroutineleak", p.midSecure(pprof.Handler("goroutineleak").ServeHTTP))
-		p.httpd.Handle(prefix+"/debug/pprof/heap", p.midSecure(pprof.Handler("heap").ServeHTTP))
-		p.httpd.Handle(prefix+"/debug/pprof/mutex", p.midSecure(pprof.Handler("mutex").ServeHTTP))
-		p.httpd.Handle(prefix+"/debug/pprof/threadcreate", p.midSecure(pprof.Handler("threadcreate").ServeHTTP))
 
-		p.httpd.Handle(prefix+"/debug/fgprof", p.midSecure(fgprof.Handler().ServeHTTP))
+		p.httpd.Handle(prefix+"/debug/pprof/profile", p.midSecure(noWriteDeadline(pprof.Profile)))
+		p.httpd.Handle(prefix+"/debug/pprof/trace", p.midSecure(noWriteDeadline(pprof.Trace)))
+		for _, name := range []string{"allocs", "block", "goroutine", "goroutineleak", "heap", "mutex", "threadcreate"} {
+			p.httpd.Handle(prefix+"/debug/pprof/"+name, p.midSecure(noWriteDeadline(pprof.Handler(name).ServeHTTP)))
+		}
+		p.httpd.Handle(prefix+"/debug/fgprof", p.midSecure(noWriteDeadline(fgprof.Handler().ServeHTTP)))
 	}
 
 	if p.cfg.EnableWebPrettyTrace {
@@ -125,11 +122,22 @@ func (p *profd) midSecure(f http.HandlerFunc) http.HandlerFunc {
 		if !p.secure(w, r) {
 			return
 		}
+		f(w, r)
+	}
+}
 
+func noWriteDeadline(f http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+		f(w, r)
+	}
+}
+
+func noDeadline(f http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		rc := http.NewResponseController(w)
-		_ = rc.SetWriteDeadline(time.Time{})
 		_ = rc.SetReadDeadline(time.Time{})
-
+		_ = rc.SetWriteDeadline(time.Time{})
 		f(w, r)
 	}
 }
@@ -215,15 +223,9 @@ func (p *profd) auth(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func (p *profd) prettytrace(w http.ResponseWriter, r *http.Request) {
-	p.prettystackMu.Lock()
-	defer p.prettystackMu.Unlock()
-
-	// Throttle requests.
-	if time.Since(p.prettystackLastTime) < time.Second {
+	if !p.prettystackLimiter.Allow() {
 		http.Error(w, "too many requests", http.StatusTooManyRequests)
 		return
 	}
-
 	webstack.SnapshotHandler(w, r)
-	p.prettystackLastTime = time.Now()
 }
