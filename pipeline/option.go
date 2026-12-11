@@ -6,11 +6,26 @@ import (
 	"slices"
 
 	"github.com/donkeywon/golib/aio"
+	"github.com/donkeywon/golib/util/reflects"
 )
 
 type ReaderWrapFunc func(io.Reader) io.Reader
 
 type WriterWrapFunc func(io.Writer) io.Writer
+
+type StageOption func(*stage)
+
+func WrapReader(wrappers ...ReaderWrapFunc) StageOption {
+	return func(s *stage) {
+		s.rWrappers = append(s.rWrappers, wrappers...)
+	}
+}
+
+func WrapWriter(wrappers ...WriterWrapFunc) StageOption {
+	return func(s *stage) {
+		s.wWrappers = append(s.wWrappers, wrappers...)
+	}
+}
 
 type sideCloser interface {
 	closeSides(force bool) error
@@ -64,14 +79,23 @@ func AsyncWrite(opts ...aio.Option) WriterWrapFunc {
 	}
 }
 
-func Tee(w ...io.Writer) ReaderWrapFunc {
-	if len(w) == 0 {
+func Tee(ws ...io.Writer) ReaderWrapFunc {
+	if len(ws) == 0 {
 		panic("empty tee")
 	}
-	sides := slices.Clone(w)
+	for _, w := range ws {
+		if reflects.IsNil(w) {
+			panic("nil tee writer")
+		}
+	}
+	sides := slices.Clone(ws)
 	return func(r io.Reader) io.Reader {
+		side := sides[0]
+		if len(sides) > 1 {
+			side = io.MultiWriter(sides...)
+		}
 		return &teeReaderWrapper{
-			tr:    io.TeeReader(r, io.MultiWriter(sides...)),
+			tr:    io.TeeReader(r, side),
 			sides: sides,
 		}
 	}
@@ -81,13 +105,18 @@ func MultiWrite(ws ...io.Writer) WriterWrapFunc {
 	if len(ws) == 0 {
 		panic("empty multi write")
 	}
+	for _, w := range ws {
+		if reflects.IsNil(w) {
+			panic("nil multi writer")
+		}
+	}
 	sides := slices.Clone(ws)
 	return func(w io.Writer) io.Writer {
-		wss := make([]io.Writer, 0, len(sides)+1)
-		wss = append(wss, w)
-		wss = append(wss, sides...)
+		all := make([]io.Writer, 0, len(sides)+1)
+		all = append(all, w)
+		all = append(all, sides...)
 		return &multiWriteWrapper{
-			mw:    io.MultiWriter(wss...),
+			mw:    io.MultiWriter(all...),
 			sides: sides,
 		}
 	}

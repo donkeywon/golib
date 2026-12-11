@@ -6,119 +6,251 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strconv"
+	"runtime"
+	"slices"
 	"sync"
+	"time"
 
 	"github.com/donkeywon/golib/errs"
+	"github.com/donkeywon/golib/util/reflects"
 )
 
-type Pipeline struct {
-	ws []Worker
+type stage struct {
+	worker    Worker
+	rWrappers []ReaderWrapFunc
+	wWrappers []WriterWrapFunc
+}
 
-	osPipes []io.Closer
+type Pipeline struct {
+	src         io.Reader
+	srcWrappers []ReaderWrapFunc
+	dst         io.Writer
+	dstWrappers []WriterWrapFunc
+	stages      []stage
 }
 
 func New() *Pipeline {
 	return &Pipeline{}
 }
 
-func (p *Pipeline) Add(ws ...Worker) *Pipeline {
-	p.ws = append(p.ws, ws...)
+func (p *Pipeline) From(r io.Reader, wrappers ...ReaderWrapFunc) *Pipeline {
+	p.src = r
+	p.srcWrappers = slices.Clone(wrappers)
 	return p
 }
 
-func (p *Pipeline) Init(ctx context.Context) error {
-	if len(p.ws) == 0 {
-		panic("no workers")
+func (p *Pipeline) Stage(w Worker, opts ...StageOption) *Pipeline {
+	if reflects.IsNil(w) {
+		panic("nil worker")
 	}
-
-	var (
-		pr  io.ReadCloser
-		pw  io.WriteCloser
-		err error
-	)
-
-	for i := 0; i < len(p.ws)-1; i++ {
-		if p.ws[i].Writer() != nil || p.ws[i+1].Reader() != nil {
-			panic(fmt.Sprintf("writer or reader already exists between workers: %T(%d) and %T(%d)", p.ws[i], i, p.ws[i+1], i+1))
+	st := stage{worker: w}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&st)
 		}
-
-		if p.ws[i].SupportZeroCopy() && p.ws[i+1].SupportZeroCopy() && !p.ws[i].WriterWrapped() && !p.ws[i+1].ReaderWrapped() {
-			pr, pw, err = os.Pipe()
-			if err != nil {
-				return errors.Join(errs.Wrap(err, "create os pipe failed"), errs.Wrap(p.closeOSPipes(), "close os pipes failed"))
-			}
-			p.osPipes = append(p.osPipes, pr, pw)
-		} else {
-			pr, pw = io.Pipe()
-		}
-
-		p.ws[i].WriteToWriter(pw)
-		p.ws[i+1].ReadFromReader(pr)
 	}
-
-	return nil
+	p.stages = append(p.stages, st)
+	return p
 }
 
-type initializer interface {
-	Init(context.Context) error
+func (p *Pipeline) To(w io.Writer, wrappers ...WriterWrapFunc) *Pipeline {
+	p.dst = w
+	p.dstWrappers = slices.Clone(wrappers)
+	return p
 }
 
 func (p *Pipeline) Run(ctx context.Context) error {
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	if len(p.stages) == 0 {
+		panic("no stages")
+	}
+	if err := ctx.Err(); err != nil {
+		if closeErr := closeSetupOnErr(nil, p.src, p.dst); closeErr != nil {
+			return errors.Join(err, errs.Wrap(closeErr, "close failed"))
+		}
+		return err
+	}
 
-	for i, w := range p.ws {
-		if initer, ok := w.(initializer); ok {
-			err := initer.Init(runCtx)
+	n := len(p.stages)
+	inRaw := make([]io.Reader, n)
+	outRaw := make([]io.Writer, n)
+	inRaw[0] = p.src
+	outRaw[n-1] = p.dst
+
+	var osPipes []io.Closer
+	for i := range n - 1 {
+		if useOSPipe(&p.stages[i], &p.stages[i+1]) {
+			pr, pw, err := os.Pipe()
 			if err != nil {
-				return errors.Join(errs.Wrapf(err, "init worker failed: %T(%d)", w, i), errs.Wrap(p.closeOSPipes(), "close os pipes failed"))
+				if closeErr := closeSetupOnErr(osPipes, p.src, p.dst); closeErr != nil {
+					return errors.Join(errs.Wrap(err, "create os pipe failed"), errs.Wrap(closeErr, "close failed"))
+				}
+				return errs.Wrap(err, "create os pipe failed")
 			}
+			osPipes = append(osPipes, pr, pw)
+			outRaw[i], inRaw[i+1] = pw, pr
+		} else {
+			pr, pw := io.Pipe()
+			outRaw[i], inRaw[i+1] = pw, pr
 		}
 	}
 
-	defer p.closeOSPipes()
-
-	allErr := make([]error, len(p.ws))
-
-	wg := &sync.WaitGroup{}
-	for i, w := range p.ws {
-		wg.Go(func() {
-			failed := false
-			defer func() {
-				if pnc := recover(); pnc != nil {
-					failed = true
-					allErr[i] = errs.PanicToErrWithMsg(pnc, "panic on run worker "+strconv.Itoa(i))
-				}
-				if failed {
-					cancel()
-					if c, ok := w.(workerCloser); ok {
-						_ = c.Close(true)
-					} else {
-						_ = closeReader(w.Reader(), true)
-						_ = closeWriter(w.Writer(), true)
-					}
-				}
-			}()
-			err := w.Run(runCtx)
-			if err != nil {
-				failed = true
-				allErr[i] = errs.Wrapf(err, "pipeline worker failed: %T(%d)", w, i)
-			}
-		})
+	inChains := make([]*readerChain, n)
+	outChains := make([]*writerChain, n)
+	for i := range n {
+		rWraps := p.stages[i].rWrappers
+		if i == 0 && len(p.srcWrappers) > 0 {
+			rWraps = concatSlice(p.srcWrappers, rWraps)
+		}
+		wWraps := p.stages[i].wWrappers
+		if i == n-1 && len(p.dstWrappers) > 0 {
+			wWraps = concatSlice(p.dstWrappers, wWraps)
+		}
+		zc := isZeroCopy(p.stages[i].worker)
+		inChains[i] = newReaderChain(inRaw[i], rWraps, zc)
+		outChains[i] = newWriterChain(outRaw[i], wWraps, zc)
 	}
 
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	allErr := make([]error, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			allErr[i] = runStage(runCtx, cancel, i, p.stages[i].worker, inChains[i], outChains[i])
+		})
+	}
 	wg.Wait()
 	return errors.Join(allErr...)
 }
 
-func (p *Pipeline) closeOSPipes() error {
-	if len(p.osPipes) == 0 {
-		return nil
+func runStage(runCtx context.Context, cancel context.CancelFunc, idx int, w Worker, in *readerChain, out *writerChain) error {
+	var (
+		mu       sync.Mutex
+		finished bool
+		aborted  bool
+		delayT   *time.Timer
+	)
+	doAbort := func() {
+		mu.Lock()
+		if finished || aborted {
+			mu.Unlock()
+			return
+		}
+		aborted = true
+		mu.Unlock()
+		in.abortAsync()
+		out.abortAsync()
 	}
-	allErr := make([]error, len(p.osPipes))
-	for i := range len(p.osPipes) {
-		allErr[i] = p.osPipes[i].Close()
+
+	stopAfter := context.AfterFunc(runCtx, func() {
+		delay := workerAbortDelay(w)
+		if delay <= 0 {
+			doAbort()
+			return
+		}
+		mu.Lock()
+		if !finished {
+			delayT = time.AfterFunc(delay, doAbort)
+		}
+		mu.Unlock()
+	})
+
+	finishGuard := func() bool {
+		mu.Lock()
+		finished = true
+		wasAborted := aborted
+		if delayT != nil {
+			delayT.Stop()
+		}
+		mu.Unlock()
+		stopAfter()
+		return wasAborted
+	}
+
+	var (
+		runErr   error
+		panicked bool
+	)
+	func() {
+		defer func() {
+			if p := recover(); p != nil {
+				panicked = true
+				runErr = errs.PanicToErrWithMsg(p, fmt.Sprintf("panic on run worker: %T(%d)", w, idx))
+			}
+		}()
+		runErr = w.Run(runCtx, in.reader(), out.writer())
+	}()
+
+	if runErr != nil || runCtx.Err() != nil {
+		cancel()
+		finishGuard()
+		if runErr == nil {
+			runErr = runCtx.Err()
+		} else if !panicked {
+			runErr = errs.Wrapf(runErr, "pipeline worker failed: %T(%d)", w, idx)
+		}
+		if closeErr := errors.Join(in.close(true), out.close(true)); closeErr != nil {
+			return errors.Join(runErr, errs.Wrap(closeErr, "close failed"))
+		}
+		return runErr
+	}
+
+	inErr := in.close(false)
+	if inErr != nil || runCtx.Err() != nil {
+		cancel()
+		finishGuard()
+		outErr := out.close(true)
+		closeErr := errors.Join(inErr, outErr)
+		if inErr == nil && runCtx.Err() != nil {
+			if closeErr != nil {
+				return errors.Join(runCtx.Err(), errs.Wrap(closeErr, "close failed"))
+			}
+			return runCtx.Err()
+		}
+		return errs.Wrap(closeErr, "close failed")
+	}
+
+	outErr := out.close(false)
+	wasAborted := finishGuard()
+	if outErr != nil {
+		cancel()
+		return errs.Wrap(outErr, "close failed")
+	}
+	if wasAborted || runCtx.Err() != nil {
+		return runCtx.Err()
+	}
+	return nil
+}
+
+func useOSPipe(upstream, downstream *stage) bool {
+	upZC := isZeroCopy(upstream.worker) && len(upstream.wWrappers) == 0
+	downZC := isZeroCopy(downstream.worker) && len(downstream.rWrappers) == 0
+	if runtime.GOOS == "windows" {
+		return upZC && downZC
+	}
+	return upZC || downZC
+}
+
+func concatSlice[T any](a, b []T) []T {
+	out := make([]T, 0, len(a)+len(b))
+	out = append(out, a...)
+	out = append(out, b...)
+	return out
+}
+
+func closeSetupOnErr(osPipes []io.Closer, src io.Reader, dst io.Writer) error {
+	allErr := make([]error, 0, len(osPipes)+2)
+	for _, c := range osPipes {
+		if err := c.Close(); err != nil {
+			allErr = append(allErr, err)
+		}
+	}
+	if err := closeReader(src, true); err != nil {
+		allErr = append(allErr, err)
+	}
+	if err := closeWriter(dst, true); err != nil {
+		allErr = append(allErr, err)
 	}
 	return errors.Join(allErr...)
 }

@@ -113,7 +113,6 @@ func (w *AppendWriter) appendPart(opts ...httpc.Option) error {
 	)
 
 	allOpts = append(allOpts, opts...)
-	allOpts = append(allOpts, httpc.ToWriter(respBody, nil))
 	if w.isBlob {
 		url = appendQuery(w.cfg.URL, "comp=appendblock")
 		allOpts = append(allOpts,
