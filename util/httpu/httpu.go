@@ -3,7 +3,6 @@ package httpu
 import (
 	"bufio"
 	"bytes"
-	"encoding/json/v2"
 	"encoding/xml"
 	"errors"
 	"io"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/donkeywon/golib/errs"
 	"github.com/donkeywon/golib/util/conv"
+	"github.com/donkeywon/golib/util/jsons"
 	"github.com/goccy/go-yaml"
 )
 
@@ -77,7 +77,7 @@ func RespReader(w http.ResponseWriter, statusCode int, r io.Reader, headersKV ..
 }
 
 func RespJSON(w http.ResponseWriter, statusCode int, data any, headersKV ...string) {
-	RespEncoder(w, statusCode, data, MIMEJSON, func(w io.Writer, a any) error { return json.MarshalWrite(w, a) }, headersKV...)
+	RespEncoder(w, statusCode, data, MIMEJSON, func(w io.Writer, a any) error { return jsons.MarshalWrite(w, a) }, headersKV...)
 }
 
 func RespYAML(w http.ResponseWriter, statusCode int, data any, headersKV ...string) {
@@ -125,7 +125,7 @@ func ReqToJSON(r *http.Request, obj any) error {
 	if _, err := br.Peek(1); errors.Is(err, io.EOF) {
 		return nil
 	}
-	return json.UnmarshalRead(br, obj)
+	return jsons.UnmarshalRead(br, obj)
 }
 
 func ReqToXML(r *http.Request, obj any) error {
