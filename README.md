@@ -4,7 +4,7 @@ English | [简体中文](README_zh.md)
 
 A Go library for backend daemons and streaming I/O, centered on application bootstrapping, streaming pipelines, step workflows, and core runtime utilities.
 
-- **Go requirement**: Go 1.27+ (selected packages use `encoding/json/v2`)
+- **Go requirement**: Go 1.27+
 
 ## Key Capabilities
 
