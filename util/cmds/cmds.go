@@ -5,7 +5,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"strings"
 	"syscall"
 	"time"
 )
@@ -35,14 +34,8 @@ func EnvMap(m map[string]string) Option {
 		if cmd.Env == nil {
 			cmd.Env = os.Environ()
 		}
-		var sb strings.Builder
 		for k, v := range m {
-			sb.Grow(len(k) + 1 + len(v))
-			sb.WriteString(k)
-			sb.WriteByte('=')
-			sb.WriteString(v)
-			cmd.Env = append(cmd.Env, sb.String())
-			sb.Reset()
+			cmd.Env = append(cmd.Env, k+"="+v)
 		}
 	}
 }
@@ -53,20 +46,14 @@ func EnvKVs(kvs ...string) Option {
 			return
 		}
 		if len(kvs)%2 != 0 {
-			panic("even env kv count")
+			panic("odd env kv count")
 		}
 		if cmd.Env == nil {
 			cmd.Env = os.Environ()
 		}
 
-		var sb strings.Builder
 		for i := 0; i < len(kvs); i += 2 {
-			sb.Grow(len(kvs[i]) + 1 + len(kvs[i+1]))
-			sb.WriteString(kvs[i])
-			sb.WriteByte('=')
-			sb.WriteString(kvs[i+1])
-			cmd.Env = append(cmd.Env, sb.String())
-			sb.Reset()
+			cmd.Env = append(cmd.Env, kvs[i]+"="+kvs[i+1])
 		}
 	}
 }

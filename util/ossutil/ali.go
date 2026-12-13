@@ -40,7 +40,6 @@ func ParseAliOSSURL(url string) (bool, string, string) {
 }
 
 func AliSign(req *http.Request, ak, sk, region string) error {
-	query := req.URL.Query()
 	headers := req.Header
 
 	now := time.Now().UTC()
@@ -50,10 +49,6 @@ func AliSign(req *http.Request, ak, sk, region string) error {
 	headers.Set(HeaderAliDate, nowFormat)
 	headers.Set(HeaderAliContentSHA256, UnsignedPayloadHash)
 	headers.Set(httpu.HeaderDate, now.Format(http.TimeFormat))
-
-	for key := range query {
-		sort.Strings(query[key])
-	}
 
 	sanitizeHostForHeader(req)
 
@@ -92,12 +87,9 @@ func aliBuildAuthorizationHeader(credentialStr string, signature string) string 
 }
 
 func aliIsDefaultSignedHeader(low string) bool {
-	if strings.HasPrefix(low, HeaderAliOSSPrefix) ||
+	return strings.HasPrefix(low, HeaderAliOSSPrefix) ||
 		low == "content-type" ||
-		low == "content-md5" {
-		return true
-	}
-	return false
+		low == "content-md5"
 }
 
 func aliCalcCanonicalRequest(req *http.Request, additionalHeaders []string) string {

@@ -104,7 +104,7 @@ func NewReader(ctx context.Context, url string, opts ...Option) *Reader {
 		} else {
 			trans = &http.Transport{
 				Proxy:                 http.ProxyFromEnvironment,
-				DialContext:           defaultTransportDialContext(&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}),
+				DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 				ForceAttemptHTTP2:     true,
 				IdleConnTimeout:       90 * time.Second,
 				TLSHandshakeTimeout:   10 * time.Second,
@@ -125,10 +125,6 @@ func NewReader(ctx context.Context, url string, opts ...Option) *Reader {
 	}
 
 	return r
-}
-
-func defaultTransportDialContext(dialer *net.Dialer) func(context.Context, string, string) (net.Conn, error) {
-	return dialer.DialContext
 }
 
 func (r *Reader) Read(p []byte) (int, error) {

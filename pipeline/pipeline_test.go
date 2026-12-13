@@ -42,13 +42,6 @@ func TestFromToStage(t *testing.T) {
 	})
 }
 
-func TestConcatSlice(t *testing.T) {
-	got := concatSlice([]int{1, 2}, []int{3})
-	assert.Equal(t, []int{1, 2, 3}, got)
-	assert.Empty(t, concatSlice[int](nil, nil))
-	assert.Empty(t, concatSlice[int](nil, []int{}))
-}
-
 func TestUseOSPipe(t *testing.T) {
 	zc := stage{worker: zcWorker{zc: true}}
 	nzc := stage{worker: zcWorker{zc: false}}

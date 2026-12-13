@@ -99,11 +99,11 @@ func (p *Pipeline) Run(ctx context.Context) error {
 	for i := range n {
 		rWraps := p.stages[i].rWrappers
 		if i == 0 && len(p.srcWrappers) > 0 {
-			rWraps = concatSlice(p.srcWrappers, rWraps)
+			rWraps = slices.Concat(p.srcWrappers, rWraps)
 		}
 		wWraps := p.stages[i].wWrappers
 		if i == n-1 && len(p.dstWrappers) > 0 {
-			wWraps = concatSlice(p.dstWrappers, wWraps)
+			wWraps = slices.Concat(p.dstWrappers, wWraps)
 		}
 		zc := isZeroCopy(p.stages[i].worker)
 		inChains[i] = newReaderChain(inRaw[i], rWraps, zc)
@@ -235,13 +235,6 @@ func useOSPipe(upstream, downstream *stage) bool {
 		return upZC && downZC
 	}
 	return upZC || downZC
-}
-
-func concatSlice[T any](a, b []T) []T {
-	out := make([]T, 0, len(a)+len(b))
-	out = append(out, a...)
-	out = append(out, b...)
-	return out
 }
 
 func closeSetupOnErr(osPipes []io.Closer, src io.Reader, dst io.Writer) error {

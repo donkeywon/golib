@@ -8,16 +8,10 @@ import (
 	"github.com/donkeywon/golib/kvs"
 	"github.com/donkeywon/golib/plugin"
 	"github.com/donkeywon/golib/util/yamls"
-	"github.com/goccy/go-yaml"
 	"github.com/tidwall/gjson"
 )
 
 type Type string
-
-var (
-	yamlTypePath, _ = yaml.PathString("$.type")
-	yamlCfgPath, _  = yaml.PathString("$.cfg")
-)
 
 type Cfg struct {
 	Type Type `json:"type" validate:"required" yaml:"type"`

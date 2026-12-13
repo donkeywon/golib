@@ -31,20 +31,16 @@ var (
 type TaskState uint32
 
 func (ts TaskState) String() string {
-	var s string
 	switch ts {
 	case TaskStatePending:
-		s = "pending"
+		return "pending"
 	case TaskStateRunning:
-		s = "running"
+		return "running"
 	case TaskStateStopping:
-		s = "stopping"
-	case TaskStateUnknown:
-		s = "unknown"
+		return "stopping"
 	default:
-		s = "unknown"
+		return "unknown"
 	}
-	return s
 }
 
 const (
@@ -85,6 +81,20 @@ func (ti *taskInfo) getState() TaskState {
 	defer ti.mu.RUnlock()
 
 	return ti.state
+}
+
+func (ti *taskInfo) stop() (TaskState, bool) {
+	ti.mu.Lock()
+	defer ti.mu.Unlock()
+
+	old := ti.state
+	switch old {
+	case TaskStateUnknown, TaskStatePending, TaskStateRunning:
+		ti.state = TaskStateStopping
+		return old, true
+	default:
+		return old, false
+	}
 }
 
 type Taskd interface {
@@ -128,11 +138,7 @@ func New() boot.Daemon {
 }
 
 func (td *taskd) Init(ctx context.Context) error {
-	err := v.StructCtx(ctx, &td.cfg)
-	if err != nil {
-		return err
-	}
-	return nil
+	return v.StructCtx(ctx, &td.cfg)
 }
 
 func (td *taskd) Run(ctx context.Context) error {
@@ -178,28 +184,16 @@ func (td *taskd) StopTask(ctx context.Context, taskID string) error {
 		return ErrTaskNotExists
 	}
 
-	_, success := ti.changeState(TaskStateUnknown, TaskStateStopping)
-	if success {
-		td.removeTaskInfo(taskID, ti)
-		ti.cancel()
-		return nil
-	}
-
-	_, success = ti.changeState(TaskStatePending, TaskStateStopping)
-	if success {
-		// clean by defer in submit
-		ti.cancel()
-		return nil
-	}
-
-	old, success := ti.changeState(TaskStateRunning, TaskStateStopping)
-	if !success {
+	old, ok := ti.stop()
+	if !ok {
 		if old == TaskStateStopping {
 			return ErrTaskAlreadyStopping
 		}
 		return errs.Errorf("task not running: %s", old.String())
 	}
-
+	if old == TaskStateUnknown {
+		td.removeTaskInfo(taskID, ti)
+	}
 	ti.cancel()
 	return nil
 }
@@ -348,12 +342,6 @@ func (td *taskd) createAndSubmit(ctx context.Context, taskCfg task.Cfg, wait boo
 	if err != nil {
 		td.hookTask(ctx, t, err, td.createHooks, "create", hookExtra)
 		return t, errs.Wrapf(err, "create task failed")
-	}
-
-	select {
-	case <-td.ctx.Done():
-		return nil, ErrStopping
-	default:
 	}
 
 	ti := &taskInfo{task: t}

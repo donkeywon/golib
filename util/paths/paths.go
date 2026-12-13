@@ -12,16 +12,5 @@ func DirExist(path string) bool {
 
 func PathExist(path string, isDir bool) bool {
 	info, err := os.Stat(path)
-	if os.IsNotExist(err) {
-		return false
-	}
-	if info == nil {
-		return false
-	}
-
-	if info.IsDir() && !isDir || !info.IsDir() && isDir {
-		return false
-	}
-
-	return true
+	return err == nil && info.IsDir() == isDir
 }

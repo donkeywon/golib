@@ -3,12 +3,9 @@ package proc
 import (
 	"context"
 	"errors"
-	"math"
 	"os"
-	"sync/atomic"
 	"syscall"
 	"time"
-	"unsafe"
 
 	"github.com/donkeywon/golib/errs"
 	"github.com/shirou/gopsutil/v4/process"
@@ -147,12 +144,15 @@ func CalcProcTreeMemoryUsage(ctx context.Context, pid int) (uint64, error) {
 }
 
 func CalcProcessesCPUPercent(ctx context.Context, interval time.Duration, ps ...*process.Process) (float64, error) {
-	var totalCPU float64
+	if len(ps) == 0 {
+		return 0, nil
+	}
 
-	eg, ctx := errgroup.WithContext(ctx)
-	for _, p := range ps {
+	perProc := make([]float64, len(ps))
+	eg, egctx := errgroup.WithContext(ctx)
+	for i, p := range ps {
 		eg.Go(func() error {
-			cpuPercent, err := p.PercentWithContext(ctx, interval)
+			cpuPercent, err := p.PercentWithContext(egctx, interval)
 			if isProcNotExist(err) {
 				return nil
 			}
@@ -160,16 +160,19 @@ func CalcProcessesCPUPercent(ctx context.Context, interval time.Duration, ps ...
 				return err
 			}
 
-			atomicAddFloat64(&totalCPU, cpuPercent)
+			perProc[i] = cpuPercent
 			return nil
 		})
 	}
 
-	err := eg.Wait()
-	if err != nil {
+	if err := eg.Wait(); err != nil {
 		return 0, err
 	}
 
+	var totalCPU float64
+	for _, v := range perProc {
+		totalCPU += v
+	}
 	return totalCPU, nil
 }
 
@@ -186,19 +189,6 @@ func CalcProcessesMemoryUsage(ps ...*process.Process) (uint64, error) {
 		totalMemory += memInfo.RSS
 	}
 	return totalMemory, nil
-}
-
-func atomicAddFloat64(addr *float64, delta float64) (newVal float64) {
-	addrUint64 := (*uint64)(unsafe.Pointer(addr))
-	for {
-		oldBits := atomic.LoadUint64(addrUint64)
-		oldVal := math.Float64frombits(oldBits)
-		newVal = oldVal + delta
-		newBits := math.Float64bits(newVal)
-		if atomic.CompareAndSwapUint64(addrUint64, oldBits, newBits) {
-			return newVal
-		}
-	}
 }
 
 func pidsToProcess(ctx context.Context, skipNotExists bool, pids ...int) ([]*process.Process, error) {

@@ -68,6 +68,10 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(f.initDelay)
 		if f.initReady != nil {
 			f.initOnce.Do(func() { close(f.initReady) })
+			// 等客户端取消(Close 打断在途 init)再决定是否返回 UploadId,
+			// 否则响应可能在 Close 之前就写出去, "init 被打断" 这条路径会偶发不成立。
+			<-r.Context().Done()
+			return
 		}
 		code := orDefault(f.initStatus, http.StatusOK)
 		w.WriteHeader(code)

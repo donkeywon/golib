@@ -143,15 +143,7 @@ func noDeadline(f http.HandlerFunc) http.HandlerFunc {
 }
 
 func (p *profd) secure(w http.ResponseWriter, r *http.Request) bool {
-	if !p.ipAllowed(w, r) {
-		return false
-	}
-
-	if !p.auth(w, r) {
-		return false
-	}
-
-	return true
+	return p.ipAllowed(w, r) && p.auth(w, r)
 }
 
 func (p *profd) ipAllowed(w http.ResponseWriter, r *http.Request) bool {

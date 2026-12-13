@@ -84,6 +84,17 @@ func (r *Registry) Reg[C any](ns Namespace, m Module, n Name, creator plugin.Cre
 	r.version++
 }
 
+type initAbortError struct {
+	err error
+}
+
+type initSession struct {
+	ctx      context.Context
+	cfgReady bool
+	stack    []string
+	abortErr error
+}
+
 type Svcd struct {
 	cfg Cfg
 	reg *Registry
@@ -93,6 +104,8 @@ type Svcd struct {
 
 	cachedCfgs []boot.AdditionalCfg
 	cachedVer  uint64
+
+	initSess *initSession
 }
 
 func New() boot.Daemon {
@@ -108,7 +121,24 @@ func NewWithRegistry(reg *Registry) *Svcd {
 	}
 }
 
+func (s *Svcd) SetCfg(cfg Cfg) {
+	s.cfg = cfg
+}
+
+func (s *Svcd) Run(ctx context.Context) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (s *Svcd) cfgsReady() bool {
+	return s.cfgSetters != nil && s.cachedVer == s.reg.version
+}
+
 func (s *Svcd) AdditionalCfgs() []boot.AdditionalCfg {
+	if s.cfgsReady() {
+		return slices.Clone(s.cachedCfgs)
+	}
+
 	if s.cfgSetters != nil && s.cachedVer == s.reg.version {
 		return slices.Clone(s.cachedCfgs)
 	}
@@ -129,60 +159,102 @@ func (s *Svcd) AdditionalCfgs() []boot.AdditionalCfg {
 	return slices.Clone(cfgs)
 }
 
-func (s *Svcd) Init(ctx context.Context) error {
-	l := zerolog.Ctx(ctx)
+func (s *Svcd) Init(ctx context.Context) (err error) {
 	s.svcMap = make(map[string]Svc, len(s.reg.fqns))
-
-	useCached := s.cfgSetters != nil && s.cachedVer == s.reg.version
-	for _, fqn := range s.reg.fqns {
-		creator := s.reg.creators[fqn]
-
-		ins := creator()
-		if reflects.IsNil(ins) {
-			return errs.Errorf("nil svc: %s", fqn)
-		}
-
-		if useCached {
-			if setter, hasCfg := s.cfgSetters[fqn]; hasCfg {
-				setter(ins)
-			}
-		} else if factory, hasCfg := s.reg.cfgCreators[fqn]; hasCfg {
-			_, defaultSetter := factory()
-			defaultSetter(ins)
-		}
-
-		sctx := l.With().Str("svc", fqn).Logger().WithContext(ctx)
-		if err := ins.Init(sctx); err != nil {
-			return errs.Wrapf(err, "init svc failed: %s", fqn)
-		}
-
-		s.svcMap[fqn] = ins
+	s.initSess = &initSession{
+		ctx:      ctx,
+		cfgReady: s.cfgsReady(),
 	}
+	defer func() {
+		s.initSess = nil
+		if p := recover(); p != nil {
+			if ae, ok := p.(initAbortError); ok {
+				err = ae.err
+				return
+			}
+			panic(p)
+		}
+	}()
 
+	for _, fqn := range s.reg.fqns {
+		if _, err = s.initOne(fqn); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
-func (s *Svcd) SetCfg(cfg Cfg) {
-	s.cfg = cfg
-}
+func (s *Svcd) initOne(fqn string) (Svc, error) {
+	sess := s.initSess
+	if ins, done := s.svcMap[fqn]; done {
+		return ins, nil
+	}
+	if err := sess.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if idx := slices.Index(sess.stack, fqn); idx >= 0 {
+		cycle := append(slices.Clone(sess.stack[idx:]), fqn)
+		return nil, errs.Errorf("cycle dep: %s", strings.Join(cycle, " -> "))
+	}
 
-func (s *Svcd) Run(ctx context.Context) error {
-	<-ctx.Done()
-	return ctx.Err()
+	creator := s.reg.creators[fqn]
+	if creator == nil {
+		return nil, errs.Errorf("svc not registered: %s", fqn)
+	}
+
+	sess.stack = append(sess.stack, fqn)
+	defer func() {
+		sess.stack = sess.stack[:len(sess.stack)-1]
+	}()
+
+	ins := creator()
+	if reflects.IsNil(ins) {
+		return nil, errs.Errorf("nil svc: %s", fqn)
+	}
+
+	if sess.cfgReady {
+		if setter, hasCfg := s.cfgSetters[fqn]; hasCfg {
+			setter(ins)
+		}
+	} else if factory, hasCfg := s.reg.cfgCreators[fqn]; hasCfg {
+		_, defaultSetter := factory()
+		defaultSetter(ins)
+	}
+
+	sctx := zerolog.Ctx(sess.ctx).With().Str("svc", fqn).Logger().WithContext(sess.ctx)
+	if err := ins.Init(sctx); err != nil {
+		return nil, errs.Wrapf(err, "init svc failed: %s", fqn)
+	}
+	if sess.abortErr != nil {
+		return nil, sess.abortErr
+	}
+
+	s.svcMap[fqn] = ins
+	return ins, nil
 }
 
 func (s *Svcd) Get[S Svc](ns Namespace, m Module, n Name) S {
 	fqn := buildFQN(ns, m, n)
 	ins, exists := s.svcMap[fqn]
 	if !exists {
-		panic(fmt.Errorf("svc not exists, register first or incorrect dependencies order, FQN: %s", fqn))
+		if s.initSess == nil {
+			if s.reg.creators[fqn] == nil {
+				panic(fmt.Errorf("svc not registered: %s", fqn))
+			}
+			panic(fmt.Errorf("svc not initialized: %s", fqn))
+		}
+		var err error
+		ins, err = s.initOne(fqn)
+		if err != nil {
+			s.initSess.abortErr = err
+			panic(initAbortError{err: err})
+		}
 	}
 
 	svcIns, ok := ins.(S)
 	if !ok {
 		panic(fmt.Errorf("svc %s is not type of %s", fqn, reflect.TypeFor[S]()))
 	}
-
 	return svcIns
 }
 
@@ -191,7 +263,7 @@ func Get[S Svc](ctx context.Context, ns Namespace, m Module, n Name) S {
 }
 
 func Reg[C any](ns Namespace, m Module, n Name, creator plugin.Creator[Svc], cfgCreator plugin.CfgCreator[C]) {
-	defaultRegistry.Reg[C](ns, m, n, creator, cfgCreator)
+	defaultRegistry.Reg(ns, m, n, creator, cfgCreator)
 }
 
 func buildFQN(ns Namespace, m Module, n Name) string {
@@ -202,17 +274,16 @@ func validate[C any](ns Namespace, m Module, n Name, creator plugin.Creator[Svc]
 	if creator == nil {
 		panic("nil svc creator")
 	}
-
 	if strings.Contains(string(ns), ".") || strings.Contains(string(m), ".") || strings.Contains(string(n), ".") {
 		panic("namespace or module or name must not contain dot(.) character")
 	}
-	if string(ns) == "" {
+	if ns == "" {
 		panic("empty svc namespace")
 	}
-	if string(m) == "" {
+	if m == "" {
 		panic("empty svc module")
 	}
-	if string(n) == "" {
+	if n == "" {
 		panic("empty svc name")
 	}
 	if cfgCreator != nil && reflect.TypeFor[C]().Kind() != reflect.Struct {
