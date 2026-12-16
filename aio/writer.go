@@ -10,6 +10,7 @@ import (
 	"github.com/donkeywon/golib/util/reflects"
 )
 
+// AsyncWriter buffers writes and flushes them from a background goroutine.
 type AsyncWriter struct {
 	opt option
 	w   io.Writer
@@ -30,6 +31,7 @@ type AsyncWriter struct {
 	closeErr  error
 }
 
+// NewAsyncWriter wraps w with an asynchronous writer.
 func NewAsyncWriter(w io.Writer, opts ...Option) *AsyncWriter {
 	if reflects.IsNil(w) {
 		panic("nil writer")

@@ -34,6 +34,8 @@ var defaultBooter = New()
 
 type ctxKeyBooter struct{}
 
+// Booter registers daemon types, loads config and supervises the daemons:
+// create -> Init (registration order) -> Run concurrently -> stop in reverse order.
 type Booter struct {
 	pluginRegistry *plugin.Registry
 
@@ -46,6 +48,7 @@ type Booter struct {
 	stopping atomic.Bool
 }
 
+// FromCtx returns the Booter that Boot stored in ctx; it panics when absent.
 func FromCtx(ctx context.Context) *Booter {
 	b := ctx.Value(ctxKeyBooter{})
 	if b == nil {
@@ -54,10 +57,12 @@ func FromCtx(ctx context.Context) *Booter {
 	return b.(*Booter)
 }
 
+// WithCtx returns a context carrying Booter.
 func WithCtx(ctx context.Context, b *Booter) context.Context {
 	return context.WithValue(ctx, ctxKeyBooter{}, b)
 }
 
+// New creates an empty Booter.
 func New() *Booter {
 	return &Booter{
 		pluginRegistry:   plugin.NewRegistry(),
@@ -65,6 +70,7 @@ func New() *Booter {
 	}
 }
 
+// Reg registers a daemon type together with its config creator.
 func (b *Booter) Reg[C any](typ DaemonType, creator plugin.Creator[Daemon], cfgCreator plugin.CfgCreator[C]) *Booter {
 	if typ == "" {
 		panic("empty daemon type")
@@ -79,6 +85,7 @@ func (b *Booter) Reg[C any](typ DaemonType, creator plugin.Creator[Daemon], cfgC
 	return b
 }
 
+// RegCfg registers a standalone config block, parsed like a daemon config.
 func (b *Booter) RegCfg[C any](name string, cfg *C) *Booter {
 	if slices.Contains(b.daemonTypes, DaemonType(name)) {
 		panic("cfg name conflict with daemon: " + name)
@@ -92,6 +99,7 @@ func (b *Booter) RegCfg[C any](name string, cfg *C) *Booter {
 	return b
 }
 
+// Get returns the daemon of type D created by Boot; it panics when missing.
 func (b *Booter) Get[D Daemon](typ DaemonType) D {
 	d, exists := b.daemonsMap[typ]
 	if !exists {
@@ -104,6 +112,8 @@ func (b *Booter) Get[D Daemon](typ DaemonType) D {
 	return dd
 }
 
+// Boot loads config, creates daemons, calls Init in registration order, runs them
+// and stops them in reverse order on a signal or when any daemon exits.
 func (b *Booter) Boot(ctx context.Context, opt ...Option) error {
 	if err := b.createDaemons(); err != nil {
 		return errs.Wrapf(err, "create daemons failed")
@@ -568,14 +578,17 @@ func buildFlagParser(options *booterOption, cfgMap map[string]any, cfgKeys []str
 	return flagParser, nil
 }
 
+// Reg registers a daemon on the default Booter.
 func Reg[C any](typ DaemonType, creator plugin.Creator[Daemon], cfgCreator plugin.CfgCreator[C]) *Booter {
 	return defaultBooter.Reg(typ, creator, cfgCreator)
 }
 
+// RegCfg registers a config block on the default Booter.
 func RegCfg[C any](name string, cfg *C) *Booter {
 	return defaultBooter.RegCfg(name, cfg)
 }
 
+// Boot runs the default Booter.
 func Boot(ctx context.Context, opt ...Option) error {
 	return defaultBooter.Boot(ctx, opt...)
 }

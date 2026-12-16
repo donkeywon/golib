@@ -21,7 +21,10 @@ import (
 	"github.com/donkeywon/golib/util/ossutil"
 )
 
-// MultiPartWriter for s3 storage.
+// MultiPartWriter uploads an object in parts (optionally in parallel) and completes or
+// aborts the upload session on Close / CloseWithError.
+// for S3-compatible object storage
+// (AWS S3, Aliyun OSS, Huawei OBS, Azure Blob, MinIO) with built-in request signing.
 // MUST use with [bufio.NewWriterSize].
 type MultiPartWriter struct {
 	ctx    context.Context
@@ -51,6 +54,7 @@ type MultiPartWriter struct {
 	mu                      sync.Mutex
 }
 
+// NewMultiPartWriter creates a multipart writer for cfg.URL.
 func NewMultiPartWriter(ctx context.Context, cfg Cfg) *MultiPartWriter {
 	cfg.setDefaults()
 	w := &MultiPartWriter{

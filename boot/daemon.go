@@ -6,8 +6,11 @@ import (
 	"os"
 )
 
+// DaemonType names a daemon in configuration and in the registry.
 type DaemonType string
 
+// Daemon is a supervised component. Run blocks until ctx is canceled or the daemon
+// fails; an optional Init(ctx) error runs once, before any daemon starts.
 type Daemon interface {
 	Run(context.Context) error
 }
@@ -16,6 +19,8 @@ type initializer interface {
 	Init(context.Context) error
 }
 
+// AdditionalCfg is a config block registered under its own name (for example a
+// service's config).
 type AdditionalCfg struct {
 	name  string
 	ptr   any

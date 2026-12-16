@@ -12,6 +12,7 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+// RxTxRateLimiter limits both receive and transmit throughput.
 type RxTxRateLimiter interface {
 	io.Closer
 	Init(ctx context.Context) error

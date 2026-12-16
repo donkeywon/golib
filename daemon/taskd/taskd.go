@@ -28,6 +28,7 @@ var (
 	ErrTaskStateChangedBeforeRunning = errors.New("task state changed before running")
 )
 
+// TaskState is the lifecycle state of a submitted task.
 type TaskState uint32
 
 func (ts TaskState) String() string {
@@ -50,6 +51,7 @@ const (
 	TaskStateStopping TaskState = 3
 )
 
+// Hook is called on task create / run / done.
 type Hook func(context.Context, *task.Task, error, *HookExtraData)
 
 type HookExtraData struct {
@@ -97,6 +99,7 @@ func (ti *taskInfo) stop() (TaskState, bool) {
 	}
 }
 
+// Taskd submits, tracks, stops and queries tasks by ID.
 type Taskd interface {
 	boot.Daemon
 	SubmitTask(ctx context.Context, taskCfg task.Cfg) (*task.Task, error)

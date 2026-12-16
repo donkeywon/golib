@@ -21,6 +21,9 @@ type stage struct {
 	wWrappers []WriterWrapFunc
 }
 
+// Pipeline wires a source, Worker stages and a destination together
+// runs a source, ordered Worker stages and a destination as concurrent.
+// goroutines connected by [os.Pipe] (zero-copy) or [io.Pipe], with per-stage wrapper chains.
 type Pipeline struct {
 	src         io.Reader
 	srcWrappers []ReaderWrapFunc
@@ -29,16 +32,19 @@ type Pipeline struct {
 	stages      []stage
 }
 
+// New creates an empty pipeline: fill it with From/Stage/To and call Run.
 func New() *Pipeline {
 	return &Pipeline{}
 }
 
+// From sets the source and the reader wrappers applied to the first stage.
 func (p *Pipeline) From(r io.Reader, wrappers ...ReaderWrapFunc) *Pipeline {
 	p.src = r
 	p.srcWrappers = slices.Clone(wrappers)
 	return p
 }
 
+// Stage appends a worker stage; opts attach reader/writer wrappers to it.
 func (p *Pipeline) Stage(w Worker, opts ...StageOption) *Pipeline {
 	if reflects.IsNil(w) {
 		panic("nil worker")
@@ -53,12 +59,14 @@ func (p *Pipeline) Stage(w Worker, opts ...StageOption) *Pipeline {
 	return p
 }
 
+// To sets the destination and the writer wrappers applied to the last stage.
 func (p *Pipeline) To(w io.Writer, wrappers ...WriterWrapFunc) *Pipeline {
 	p.dst = w
 	p.dstWrappers = slices.Clone(wrappers)
 	return p
 }
 
+// Run starts all stages concurrently, waits for every one of them and joins their errors.
 func (p *Pipeline) Run(ctx context.Context) error {
 	if len(p.stages) == 0 {
 		panic("no stages")

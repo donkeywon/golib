@@ -1,3 +1,4 @@
+// Package workers provides the built-in pipeline workers: Cmd and Copy.
 package workers
 
 import (

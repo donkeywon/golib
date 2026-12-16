@@ -32,6 +32,7 @@ var (
 
 type cfgAndSetterCreator func() (boot.AdditionalCfg, func(Svc))
 
+// Registry holds the registered services and their config creators.
 type Registry struct {
 	fqns        []string
 	creators    map[string]plugin.Creator[Svc]
@@ -39,6 +40,7 @@ type Registry struct {
 	version     uint64
 }
 
+// NewRegistry creates an empty registry.
 func NewRegistry() *Registry {
 	return &Registry{
 		fqns:        make([]string, 0, initSize),
@@ -98,6 +100,7 @@ type initSession struct {
 	abortErr error
 }
 
+// Svcd is the daemon that owns a registry and initializes the services.
 type Svcd struct {
 	cfg Cfg
 	reg *Registry
@@ -115,6 +118,7 @@ func New() boot.Daemon {
 	return NewWithRegistry(defaultRegistry)
 }
 
+// NewWithRegistry creates a Svcd backed by reg.
 func NewWithRegistry(reg *Registry) *Svcd {
 	if reg == nil {
 		panic("nil svcd registry")
@@ -239,6 +243,8 @@ func (s *Svcd) initOne(fqn string) (Svc, error) {
 	return ins, nil
 }
 
+// Get returns the service, lazily initializing it (and its dependencies) when called
+// during Init.
 func (s *Svcd) Get[S Svc](ns Namespace, m Module, n Name) S {
 	fqn := buildFQN(ns, m, n)
 	ins, exists := s.svcMap[fqn]
@@ -264,10 +270,12 @@ func (s *Svcd) Get[S Svc](ns Namespace, m Module, n Name) S {
 	return svcIns
 }
 
+// Get looks up the Svcd daemon in ctx and returns the named service from it.
 func Get[S Svc](ctx context.Context, ns Namespace, m Module, n Name) S {
 	return boot.FromCtx(ctx).Get[*Svcd](DaemonTypeSvcd).Get[S](ns, m, n)
 }
 
+// Reg registers a service on the default registry.
 func Reg[C any](ns Namespace, m Module, n Name, creator plugin.Creator[Svc], cfgCreator plugin.CfgCreator[C]) {
 	defaultRegistry.Reg(ns, m, n, creator, cfgCreator)
 }

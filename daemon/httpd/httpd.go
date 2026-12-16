@@ -18,6 +18,7 @@ var _ HTTPd = (*httpd)(nil)
 
 const alreadyInitializedMsg = "httpd already started, register in OnCreated or Init"
 
+// HTTPd is the HTTP server daemon.
 type HTTPd interface {
 	boot.Daemon
 	SetRouter(Router)

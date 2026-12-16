@@ -13,6 +13,7 @@ import (
 	"github.com/donkeywon/golib/util/ossutil"
 )
 
+// AppendWriter appends chunks to an appendable oss object (S3 append / Azure append blob).
 type AppendWriter struct {
 	ctx         context.Context
 	cfg         Cfg
@@ -22,6 +23,7 @@ type AppendWriter struct {
 	blobCreated bool
 }
 
+// NewAppendWriter creates an append writer for cfg.URL.
 func NewAppendWriter(ctx context.Context, cfg Cfg) *AppendWriter {
 	cfg.setDefaults()
 	w := &AppendWriter{

@@ -61,24 +61,28 @@ func (m *multiWriteWrapper) closeSides(cause error) error {
 	return closeWriters(m.sides, cause)
 }
 
+// BufRead wraps the reader with a [bufio.Reader] of the given size.
 func BufRead(size int) ReaderWrapFunc {
 	return func(r io.Reader) io.Reader {
 		return bufio.NewReaderSize(r, size)
 	}
 }
 
+// BufWrite wraps the writer with a [bufio.Writer] of the given size.
 func BufWrite(size int) WriterWrapFunc {
 	return func(w io.Writer) io.Writer {
 		return bufio.NewWriterSize(w, size)
 	}
 }
 
+// AsyncWrite wraps the writer in an aio.AsyncWriter.
 func AsyncWrite(opts ...aio.Option) WriterWrapFunc {
 	return func(w io.Writer) io.Writer {
 		return aio.NewAsyncWriter(w, opts...)
 	}
 }
 
+// Tee copies everything read into the given writers as well.
 func Tee(ws ...io.Writer) ReaderWrapFunc {
 	if len(ws) == 0 {
 		panic("empty tee")
@@ -101,6 +105,7 @@ func Tee(ws ...io.Writer) ReaderWrapFunc {
 	}
 }
 
+// MultiWrite writes to the pipeline output and to every given writer.
 func MultiWrite(ws ...io.Writer) WriterWrapFunc {
 	if len(ws) == 0 {
 		panic("empty multi write")

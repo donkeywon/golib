@@ -109,6 +109,7 @@ func TestRegValidation(t *testing.T) {
 		name      string
 		reg       func(r *Registry)
 		wantPanic bool
+		wantFQN   []string
 	}{
 		{
 			name:      "nil creator",
@@ -131,12 +132,19 @@ func TestRegValidation(t *testing.T) {
 			wantPanic: true,
 		},
 		{
-			name:      "empty namespace",
-			reg:       func(r *Registry) { r.Reg[any]("", "m", "n", func() Svc { return &testSvc{} }, nil) },
-			wantPanic: true,
+			// namespace 可以省略, FQN 退化为 module.name
+			name:    "empty namespace",
+			reg:     func(r *Registry) { r.Reg[any]("", "m", "n", func() Svc { return &testSvc{} }, nil) },
+			wantFQN: []string{"m.n"},
 		},
 		{
-			name:      "empty module",
+			// namespace 和 module 都可以省略, FQN 退化为 name
+			name:    "empty namespace and module",
+			reg:     func(r *Registry) { r.Reg[any]("", "", "n", func() Svc { return &testSvc{} }, nil) },
+			wantFQN: []string{"n"},
+		},
+		{
+			name:      "empty module with namespace set",
 			reg:       func(r *Registry) { r.Reg[any]("ns", "", "n", func() Svc { return &testSvc{} }, nil) },
 			wantPanic: true,
 		},
@@ -157,6 +165,7 @@ func TestRegValidation(t *testing.T) {
 			reg: func(r *Registry) {
 				r.Reg[testCfg]("ns", "m", "n", func() Svc { return &testSvc{} }, func() testCfg { return testCfg{} })
 			},
+			wantFQN: []string{"ns.m.n"},
 		},
 	}
 
@@ -169,7 +178,7 @@ func TestRegValidation(t *testing.T) {
 				return
 			}
 			tc.reg(r)
-			assert.Equal(t, []string{"ns.m.n"}, r.fqns)
+			assert.Equal(t, tc.wantFQN, r.fqns)
 		})
 	}
 }

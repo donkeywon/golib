@@ -2,6 +2,10 @@
 
 English | [简体中文](README_zh.md)
 
+[![Go Reference](https://pkg.go.dev/badge/github.com/donkeywon/golib.svg)](https://pkg.go.dev/github.com/donkeywon/golib)
+[![CI](https://github.com/donkeywon/golib/actions/workflows/ci.yml/badge.svg)](https://github.com/donkeywon/golib/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 A Go library for backend daemons and streaming I/O, centered on application bootstrapping, streaming pipelines, step workflows, and core runtime utilities.
 
 - **Go requirement**: Go 1.27+
@@ -25,6 +29,8 @@ A Go library for backend daemons and streaming I/O, centered on application boot
 go get github.com/donkeywon/golib
 ```
 
+Replace `yourapp` in the imports below with your own module path.
+
 ### 1. Bootstrapping, Service Dependencies & HTTP Wiring
 
 Stateless services (`svc/user`, `svc/greeter`) register in their package `init()`; HTTP middleware and routes stay in `apiloader` and attach to `httpd` via `boot.OnCreated`. `boot` runs `Init` in registration order and stops daemons in reverse order (registering `httpd` last drains in-flight requests first):
@@ -36,6 +42,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"time"
 
@@ -57,6 +64,7 @@ func main() {
 		boot.DaemonStopTimeout(15*time.Second),
 		boot.OnCreated[httpd.HTTPd](httpd.DaemonTypeHTTPd, apiloader.LoadHTTP),
 	); err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
@@ -274,3 +282,7 @@ err := pipeline.New().
 | **OS, Process & Network** | `util/cmds`, `util/proc`, `util/eth`, `util/signals`, `util/paths` | `exec.Cmd` options (`GracefulStop`/`SetPgid`/`IsSignaled`); process-tree CPU/RSS/kill/wait; NIC speed lookup; cross-platform signals and path checks |
 | **Serialization & Validation** | `util/jsons`, `util/yamls`, `util/v` | `go-json/v2` wrapper with string `time.Duration` codec; polymorphic `type`+`cfg` YAML unmarshaling via `plugin`; shared `validator/v10` instance |
 | **I/O & Helpers** | `util/iou`, `util/conv`, `util/reflects`, `util` | `ReadFill` and ring-buffer `KeepLastWriter`; unsafe zero-copy `[]byte`/`string` conversion; nil/func-name reflection helpers; slice `Unique` |
+
+## License
+
+MIT — see [LICENSE](LICENSE).

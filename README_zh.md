@@ -2,6 +2,10 @@
 
 [English](README.md) | 简体中文
 
+[![Go Reference](https://pkg.go.dev/badge/github.com/donkeywon/golib.svg)](https://pkg.go.dev/github.com/donkeywon/golib)
+[![CI](https://github.com/donkeywon/golib/actions/workflows/ci.yml/badge.svg)](https://github.com/donkeywon/golib/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Go 后端服务与流式 I/O 基础库，围绕应用引导框架、流式管道、任务编排与常用基础件构建。
 
 - **Go 版本要求**：Go 1.27+
@@ -25,6 +29,8 @@ Go 后端服务与流式 I/O 基础库，围绕应用引导框架、流式管道
 go get github.com/donkeywon/golib
 ```
 
+下面示例里的 `yourapp` 替换成你自己的模块路径。
+
 ### 1. 应用引导、服务依赖与 HTTP 装载
 
 无状态服务（`svc/user`、`svc/greeter`）在各自包的 `init()` 中注册，HTTP 中间件与路由收口在 `apiloader` 中并通过 `boot.OnCreated` 挂载到 `httpd`。`boot` 按注册顺序执行 `Init`，退出时按逆序停机（`httpd` 放最后可先排空在途请求）：
@@ -36,6 +42,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"time"
 
@@ -57,6 +64,7 @@ func main() {
 		boot.DaemonStopTimeout(15*time.Second),
 		boot.OnCreated[httpd.HTTPd](httpd.DaemonTypeHTTPd, apiloader.LoadHTTP),
 	); err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
@@ -274,3 +282,7 @@ err := pipeline.New().
 | **系统、进程与网络** | `util/cmds`、`util/proc`、`util/eth`、`util/signals`、`util/paths` | `exec.Cmd` 配置项（`GracefulStop`/`SetPgid`/`IsSignaled`）；进程树 CPU/RSS/强杀/退出等待；获取网卡速率；跨平台信号与路径存在性检查 |
 | **序列化与校验** | `util/jsons`、`util/yamls`、`util/v` | `go-json/v2` 封装（支持 `time.Duration` 字符串编解码）；基于 `plugin` 的多态 YAML 反序列化；全局 `validator/v10` 实例 |
 | **I/O 与基础辅助** | `util/iou`、`util/conv`、`util/reflects`、`util` | `ReadFill` 与环形缓冲 `KeepLastWriter`；`unsafe` 零拷贝 `[]byte`/`string` 转换；反射判空/取函数名；切片去重 `Unique` |
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。
