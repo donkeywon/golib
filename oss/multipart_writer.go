@@ -239,8 +239,6 @@ func (w *MultiPartWriter) Close() error {
 	return w.closeOnce()
 }
 
-// CloseWithError 强制关闭写入器: err 非 nil 时标记 force-abort (取消在途写入
-// 并 abort 上传会话), 且该错误优先于 ctx.Err(); err 为 nil 时与 Close() 等价。
 func (w *MultiPartWriter) CloseWithError(err error) error {
 	if err != nil {
 		w.forceAborted.Store(true)

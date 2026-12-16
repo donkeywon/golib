@@ -385,7 +385,7 @@ func TestMultiPartWriterCloseStates(t *testing.T) {
 				t.Helper()
 				w.writeMu.Lock()
 				go func() {
-					time.Sleep(20 * time.Millisecond)
+					<-w.ctx.Done() // Close 已 TryLock 失败并 cancel, 正卡在 Lock 上
 					w.writeMu.Unlock()
 				}()
 			},

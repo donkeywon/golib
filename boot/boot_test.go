@@ -1443,6 +1443,9 @@ func TestBoot(t *testing.T) {
 		cancelExternal         // 启动完成后从外部 cancel Boot 的 ctx (非信号)
 	)
 
+	// 由需要"等 daemon 真的进入 Run"的用例关闭, 避免用 sleep 赌时序
+	var started chan struct{}
+
 	tests := []struct {
 		name      string
 		prepare   func(b *Booter) []Option
@@ -1497,7 +1500,13 @@ func TestBoot(t *testing.T) {
 		{
 			name: "signal after init returns nil",
 			prepare: func(b *Booter) []Option {
-				b.Reg[any]("d1", func() Daemon { return &plainDaemon{} }, nil)
+				b.Reg[any]("d1", func() Daemon {
+					return &plainDaemon{runFn: func(ctx context.Context) error {
+						close(started)
+						<-ctx.Done()
+						return nil
+					}}
+				}, nil)
 				return []Option{nopLoggerOpt()}
 			},
 			cancelAt: cancelAfterInit,
@@ -1507,7 +1516,11 @@ func TestBoot(t *testing.T) {
 			name: "external cancel returns ctx error",
 			prepare: func(b *Booter) []Option {
 				b.Reg[any]("d1", func() Daemon {
-					return &plainDaemon{runFn: blockUntilDone}
+					return &plainDaemon{runFn: func(ctx context.Context) error {
+						close(started)
+						<-ctx.Done()
+						return nil
+					}}
 				}, nil)
 				return []Option{nopLoggerOpt()}
 			},
@@ -1535,6 +1548,8 @@ func TestBoot(t *testing.T) {
 				watchSignals = stubWatch(func(_ context.Context, cancel context.CancelCauseFunc) { ready <- cancel })
 			}
 
+			started = make(chan struct{})
+
 			b := New()
 			opts := tc.prepare(b)
 			switch tc.cancelAt {
@@ -1545,13 +1560,13 @@ func TestBoot(t *testing.T) {
 			case cancelAfterInit:
 				go func() {
 					cancel := <-ready
-					time.Sleep(50 * time.Millisecond) // initDaemons 是微秒级, 这里落在 runDaemons
+					<-started // 等 daemon 真的进入 Run, 不用 sleep 赌时序
 					cancel(signalError{syscall.SIGTERM})
 				}()
 			case cancelExternal:
 				go func() {
 					<-ready
-					time.Sleep(50 * time.Millisecond) // 等 daemon 真的跑起来
+					<-started
 					cancelBoot()
 				}()
 			}
