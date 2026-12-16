@@ -186,7 +186,7 @@ func (t *Task) runDeferSteps(ctx context.Context) error {
 	for i, st := range slices.Backward(t.deferSteps) {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return errors.Join(ctx.Err(), errors.Join(allErr...))
 		default:
 		}
 
@@ -226,7 +226,6 @@ func (t *Task) runDeferSteps(ctx context.Context) error {
 		} else {
 			allErr = append(allErr, err, herr)
 		}
-
 	}
 	return errors.Join(allErr...)
 }

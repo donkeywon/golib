@@ -376,15 +376,29 @@ func TestRun_DeferAfterHookError_StepFailed(t *testing.T) {
 
 // ---- 内部函数直接测试(white-box) ----
 
+// 语义: 取消即快速取消, defer 步骤一条都不跑; 已有的 error 仍要保留在返回值里。
 func TestRunDeferSteps_Canceled(t *testing.T) {
+	ran := false
 	tk := newTask(t, baseCfg().Defer(mockStepType, mockStepCfg{Name: "d"}))
-	tk.deferSteps = []step.Step{&mockStep{cfg: mockStepCfg{Name: "d"}}}
+	tk.deferSteps = []step.Step{&runFuncStep{run: func(context.Context) error {
+		ran = true
+		return nil
+	}}}
 
 	ctx, cancel := context.WithCancel(testCtx(t))
 	cancel()
 	err := tk.runDeferSteps(ctx)
+
 	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, ran, "取消后不得再执行 defer 步骤(快速取消)")
 }
+
+type runFuncStep struct {
+	kvs.Map[string, any]
+	run func(context.Context) error
+}
+
+func (f *runFuncStep) Run(ctx context.Context) error { return f.run(ctx) }
 
 func TestRunStep_Success(t *testing.T) {
 	tk := newTask(t, baseCfg())
