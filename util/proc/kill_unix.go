@@ -1,4 +1,4 @@
-//go:build linux || darwin || freebsd || solaris
+//go:build unix
 
 package proc
 
@@ -26,6 +26,9 @@ func MustKill(ctx context.Context, pid int, interval time.Duration, count int, s
 	}
 	if !exists {
 		return nil
+	}
+	if len(sig) == 0 {
+		return errs.Errorf("no signal provided")
 	}
 
 	for _, s := range sig {
@@ -56,6 +59,9 @@ func MustKillGroup(ctx context.Context, pgid int, interval time.Duration, count 
 	}
 	if !exists {
 		return nil
+	}
+	if len(sig) == 0 {
+		return errs.Errorf("no signal provided")
 	}
 
 	for _, s := range sig {

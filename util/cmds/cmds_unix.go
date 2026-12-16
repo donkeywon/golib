@@ -1,4 +1,4 @@
-//go:build linux || darwin || freebsd || solaris
+//go:build unix
 
 package cmds
 

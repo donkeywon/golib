@@ -6,6 +6,8 @@ import (
 	"os"
 	"syscall"
 	"time"
+
+	"github.com/donkeywon/golib/errs"
 )
 
 func Kill(pid int, sig syscall.Signal) error {
@@ -36,6 +38,9 @@ func MustKill(ctx context.Context, pid int, interval time.Duration, count int, s
 	if !exists {
 		return nil
 	}
+	if len(sig) == 0 {
+		return errs.Errorf("no signal provided")
+	}
 
 	for _, s := range sig {
 		err := Kill(pid, s)
@@ -62,6 +67,9 @@ func MustKillGroup(ctx context.Context, pgid int, interval time.Duration, count 
 	}
 	if !exists {
 		return nil
+	}
+	if len(sig) == 0 {
+		return errs.Errorf("no signal provided")
 	}
 
 	for _, s := range sig {

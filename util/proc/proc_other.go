@@ -1,4 +1,4 @@
-//go:build windows || darwin || freebsd || solaris
+//go:build !linux
 
 package proc
 
