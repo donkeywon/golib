@@ -88,6 +88,9 @@ type initAbortError struct {
 	err error
 }
 
+func (e initAbortError) Error() string { return e.err.Error() }
+func (e initAbortError) Unwrap() error { return e.err }
+
 type initSession struct {
 	ctx      context.Context
 	cfgReady bool
@@ -168,11 +171,14 @@ func (s *Svcd) Init(ctx context.Context) (err error) {
 	defer func() {
 		s.initSess = nil
 		if p := recover(); p != nil {
-			if ae, ok := p.(initAbortError); ok {
-				err = ae.err
-				return
+			switch e := p.(type) {
+			case initAbortError:
+				err = e.err
+			case error:
+				err = e
+			default:
+				panic(p)
 			}
-			panic(p)
 		}
 	}()
 

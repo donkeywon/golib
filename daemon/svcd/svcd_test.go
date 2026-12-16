@@ -421,3 +421,97 @@ func TestPackageGet(t *testing.T) {
 	ctx := boot.WithCtx(context.Background(), b)
 	require.IsType(t, &testSvc{}, Get[*testSvc](ctx, "getns", "getm", "getn"))
 }
+
+// ── 惰性初始化 / 依赖解析 ──────────────────────────────────────────────────
+
+func TestInitOnDemandDependency(t *testing.T) {
+	r := NewRegistry()
+	var (
+		order []string
+		s     *Svcd
+	)
+
+	// a 依赖 b, 但 b 注册在 a 之后 -> 初始化 a 时按需先把 b 拉起来
+	r.Reg[any]("ns", "m", "a", func() Svc {
+		return &testSvc{initFn: func(context.Context) error {
+			order = append(order, "a")
+			_ = s.Get[*testSvc]("ns", "m", "b")
+			return nil
+		}}
+	}, nil)
+	r.Reg[any]("ns", "m", "b", func() Svc {
+		return &testSvc{initFn: func(ctx context.Context) error {
+			order = append(order, "b")
+			return nil
+		}}
+	}, nil)
+
+	s = newTestSvcd(t, r)
+	require.NoError(t, s.Init(context.Background()))
+
+	require.Equal(t, []string{"a", "b"}, order, "b 必须在 a 的 Init 里被按需拉起")
+	require.Contains(t, s.svcMap, "ns.m.a")
+	require.Contains(t, s.svcMap, "ns.m.b")
+}
+
+func TestInitCycleDetected(t *testing.T) {
+	r := NewRegistry()
+	var s *Svcd
+
+	r.Reg[any]("ns", "m", "a", func() Svc {
+		return &testSvc{initFn: func(context.Context) error {
+			_ = s.Get[*testSvc]("ns", "m", "b")
+			return nil
+		}}
+	}, nil)
+	r.Reg[any]("ns", "m", "b", func() Svc {
+		return &testSvc{initFn: func(context.Context) error {
+			_ = s.Get[*testSvc]("ns", "m", "a")
+			return nil
+		}}
+	}, nil)
+
+	s = newTestSvcd(t, r)
+	err := s.Init(context.Background())
+	require.ErrorContains(t, err, "cycle dep: ns.m.a -> ns.m.b -> ns.m.a")
+}
+
+// svc 自己在 Init 里 recover 吞掉 abort panic, Init 仍然必须失败。
+func TestInitAbortSurvivesRecover(t *testing.T) {
+	r := NewRegistry()
+	var s *Svcd
+
+	r.Reg[any]("ns", "m", "a", func() Svc {
+		return &testSvc{initFn: func(context.Context) error {
+			defer func() { _ = recover() }() // 吞掉 abort panic
+			_ = s.Get[*testSvc]("ns", "m", "missing")
+			return nil
+		}}
+	}, nil)
+
+	s = newTestSvcd(t, r)
+	err := s.Init(context.Background())
+	require.ErrorContains(t, err, "svc not registered: ns.m.missing")
+}
+
+// svc.Init panic(error) 被转成初始化失败, 不让进程崩掉。
+func TestInitPanicErrorBecomesError(t *testing.T) {
+	r := NewRegistry()
+	r.Reg[any]("ns", "m", "a", func() Svc {
+		return &testSvc{initFn: func(context.Context) error { panic(errors.New("boom")) }}
+	}, nil)
+
+	s := newTestSvcd(t, r)
+	err := s.Init(context.Background())
+	require.ErrorContains(t, err, "boom")
+}
+
+func TestInitPanicNonErrorRepanics(t *testing.T) {
+	r := NewRegistry()
+	r.Reg[any]("ns", "m", "a", func() Svc {
+		return &testSvc{initFn: func(context.Context) error { panic("not an error") }}
+	}, nil)
+
+	s := newTestSvcd(t, r)
+	require.PanicsWithValue(t, "not an error", func() { _ = s.Init(context.Background()) })
+}
