@@ -11,6 +11,7 @@ import (
 	"github.com/donkeywon/golib/errs"
 	"github.com/donkeywon/golib/util/conv"
 	"github.com/donkeywon/golib/util/jsons"
+	"github.com/goccy/go-json/v2"
 	"github.com/goccy/go-yaml"
 )
 
@@ -120,7 +121,7 @@ func setContentTypeHeader(w http.ResponseWriter, t string) {
 	}
 }
 
-func ReqToJSON(r *http.Request, obj any) error {
+func ReqToJSON(r *http.Request, obj any, opt ...json.Options) error {
 	if r.Body == nil {
 		return nil
 	}
@@ -128,7 +129,7 @@ func ReqToJSON(r *http.Request, obj any) error {
 	if _, err := br.Peek(1); errors.Is(err, io.EOF) {
 		return nil
 	}
-	return jsons.UnmarshalRead(br, obj)
+	return jsons.UnmarshalRead(br, obj, opt...)
 }
 
 func ReqToXML(r *http.Request, obj any) error {

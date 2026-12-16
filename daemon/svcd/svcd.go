@@ -273,7 +273,14 @@ func Reg[C any](ns Namespace, m Module, n Name, creator plugin.Creator[Svc], cfg
 }
 
 func buildFQN(ns Namespace, m Module, n Name) string {
-	return string(ns) + "." + string(m) + "." + string(n)
+	switch {
+	case ns != "" && m != "":
+		return string(ns) + "." + string(m) + "." + string(n)
+	case m != "":
+		return string(m) + "." + string(n)
+	default:
+		return string(n)
+	}
 }
 
 func validate[C any](ns Namespace, m Module, n Name, creator plugin.Creator[Svc], cfgCreator plugin.CfgCreator[C]) {
@@ -283,14 +290,11 @@ func validate[C any](ns Namespace, m Module, n Name, creator plugin.Creator[Svc]
 	if strings.Contains(string(ns), ".") || strings.Contains(string(m), ".") || strings.Contains(string(n), ".") {
 		panic("namespace or module or name must not contain dot(.) character")
 	}
-	if ns == "" {
-		panic("empty svc namespace")
-	}
-	if m == "" {
-		panic("empty svc module")
-	}
 	if n == "" {
 		panic("empty svc name")
+	}
+	if ns != "" && m == "" {
+		panic("empty svc module when namespace is set")
 	}
 	if cfgCreator != nil && reflect.TypeFor[C]().Kind() != reflect.Struct {
 		panic(fmt.Sprintf("svc cfg creator return non-struct type, FQN: %s.%s.%s", ns, m, n))
