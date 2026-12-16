@@ -81,18 +81,18 @@ func TestUseOSPipe(t *testing.T) {
 
 func TestCloseSetupOnErr(t *testing.T) {
 	t.Run("all nil", func(t *testing.T) {
-		require.NoError(t, closeSetupOnErr(nil, nil, nil))
+		require.NoError(t, closeSetupOnErr(nil, nil, nil, nil))
 	})
 
 	t.Run("joins src and dst errors", func(t *testing.T) {
-		err := closeSetupOnErr(nil, &failingCloser{err: errBoom}, &failingCloser{err: errBoom})
+		err := closeSetupOnErr(nil, &failingCloser{err: errBoom}, &failingCloser{err: errBoom}, errBoom)
 		require.Error(t, err)
 	})
 
 	t.Run("closes os pipes", func(t *testing.T) {
 		pr, pw, err := os.Pipe()
 		require.NoError(t, err)
-		err = closeSetupOnErr([]io.Closer{pr, pw}, nil, nil)
+		err = closeSetupOnErr([]io.Closer{pr, pw}, nil, nil, errBoom)
 		require.NoError(t, err)
 	})
 }
@@ -233,23 +233,23 @@ func TestRun(t *testing.T) {
 
 // ── runStage ────────────────────────────────────────────────────────────────
 
-func newChains(t *testing.T, r io.Reader, w io.Writer) (*readerChain, *writerChain) {
+func newChains(t *testing.T, r io.Reader, w io.Writer) (*ioChain[io.Reader], *ioChain[io.Writer]) {
 	t.Helper()
 	return newReaderChain(r, nil, false), newWriterChain(w, nil, false)
 }
 
 func TestRunStage(t *testing.T) {
 	t.Run("happy path", func(t *testing.T) {
-		runCtx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		runCtx, cancel := context.WithCancelCause(context.Background())
+		defer cancel(nil)
 
 		in, out := newChains(t, strings.NewReader("x"), &bytes.Buffer{})
 		require.NoError(t, runStage(runCtx, cancel, 0, noopWorker{}, in, out))
 	})
 
 	t.Run("worker error is wrapped", func(t *testing.T) {
-		runCtx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		runCtx, cancel := context.WithCancelCause(context.Background())
+		defer cancel(nil)
 
 		in, out := newChains(t, strings.NewReader("x"), &bytes.Buffer{})
 		err := runStage(runCtx, cancel, 3, failWorker{err: errBoom}, in, out)
@@ -259,8 +259,8 @@ func TestRunStage(t *testing.T) {
 	})
 
 	t.Run("worker panic is recovered and not wrapped", func(t *testing.T) {
-		runCtx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		runCtx, cancel := context.WithCancelCause(context.Background())
+		defer cancel(nil)
 
 		in, out := newChains(t, strings.NewReader("x"), &bytes.Buffer{})
 		err := runStage(runCtx, cancel, 0, panicWorker{}, in, out)
@@ -270,21 +270,35 @@ func TestRunStage(t *testing.T) {
 	})
 
 	t.Run("worker returns nil after ctx canceled", func(t *testing.T) {
-		runCtx, cancel := context.WithCancel(context.Background())
+		runCtx, cancel := context.WithCancelCause(context.Background())
 		in, out := newChains(t, strings.NewReader("x"), &bytes.Buffer{})
 
 		done := make(chan error, 1)
 		go func() { done <- runStage(runCtx, cancel, 0, ctxWaitWorker{}, in, out) }()
 		time.Sleep(10 * time.Millisecond)
-		cancel()
+		cancel(nil)
 
 		err := <-done
 		require.ErrorIs(t, err, context.Canceled)
 	})
 
+	t.Run("force close passes the run error as cause", func(t *testing.T) {
+		runCtx, cancel := context.WithCancelCause(context.Background())
+		defer cancel(nil)
+
+		cwe := &closeWithErrorT{}
+		in := newReaderChain(strings.NewReader("x"), nil, false)
+		out := newWriterChain(cwe, nil, false)
+
+		err := runStage(runCtx, cancel, 0, failWorker{err: errBoom}, in, out)
+		require.Error(t, err)
+		assert.True(t, cwe.aborted, "失败路径必须走 CloseWithError")
+		assert.ErrorIs(t, cwe.cause, errBoom, "必须把真实 runErr 当成 cause 传下去")
+	})
+
 	t.Run("run error joins close error", func(t *testing.T) {
-		runCtx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		runCtx, cancel := context.WithCancelCause(context.Background())
+		defer cancel(nil)
 
 		in := newReaderChain(&failingCloser{err: errBoom}, nil, false)
 		out := newWriterChain(&bytes.Buffer{}, nil, false)
@@ -294,8 +308,8 @@ func TestRunStage(t *testing.T) {
 	})
 
 	t.Run("graceful close of src fails", func(t *testing.T) {
-		runCtx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		runCtx, cancel := context.WithCancelCause(context.Background())
+		defer cancel(nil)
 
 		in := newReaderChain(&failingCloser{err: errBoom}, nil, false)
 		out := newWriterChain(&bytes.Buffer{}, nil, false)
@@ -305,7 +319,7 @@ func TestRunStage(t *testing.T) {
 	})
 
 	t.Run("cancel during src close returns ctx err", func(t *testing.T) {
-		runCtx, cancel := context.WithCancel(context.Background())
+		runCtx, cancel := context.WithCancelCause(context.Background())
 
 		bc := newBlockingCloser(nil)
 		in := newReaderChain(bc, nil, false)
@@ -315,7 +329,7 @@ func TestRunStage(t *testing.T) {
 		go func() { done <- runStage(runCtx, cancel, 0, noopWorker{}, in, out) }()
 
 		<-bc.started
-		cancel()
+		cancel(nil)
 		close(bc.release)
 
 		err := <-done
@@ -323,7 +337,7 @@ func TestRunStage(t *testing.T) {
 	})
 
 	t.Run("cancel during src close joins force close error", func(t *testing.T) {
-		runCtx, cancel := context.WithCancel(context.Background())
+		runCtx, cancel := context.WithCancelCause(context.Background())
 
 		bc := newBlockingCloser(nil)
 		in := newReaderChain(bc, nil, false)
@@ -333,7 +347,7 @@ func TestRunStage(t *testing.T) {
 		go func() { done <- runStage(runCtx, cancel, 0, noopWorker{}, in, out) }()
 
 		<-bc.started
-		cancel()
+		cancel(nil)
 		close(bc.release)
 
 		err := <-done
@@ -343,7 +357,7 @@ func TestRunStage(t *testing.T) {
 	})
 
 	t.Run("dst close error cancels and reports", func(t *testing.T) {
-		runCtx, cancel := context.WithCancel(context.Background())
+		runCtx, cancel := context.WithCancelCause(context.Background())
 
 		in := newReaderChain(strings.NewReader("x"), nil, false)
 		out := newWriterChain(&failingCloser{err: errBoom}, nil, false)
@@ -355,7 +369,7 @@ func TestRunStage(t *testing.T) {
 	})
 
 	t.Run("cancel during dst close reports aborted", func(t *testing.T) {
-		runCtx, cancel := context.WithCancel(context.Background())
+		runCtx, cancel := context.WithCancelCause(context.Background())
 
 		bc := newBlockingCloser(nil)
 		in := newReaderChain(strings.NewReader("x"), nil, false)
@@ -365,7 +379,7 @@ func TestRunStage(t *testing.T) {
 		go func() { done <- runStage(runCtx, cancel, 0, noopWorker{}, in, out) }()
 
 		<-bc.started
-		cancel()
+		cancel(nil)
 		close(bc.release)
 
 		err := <-done
@@ -373,8 +387,8 @@ func TestRunStage(t *testing.T) {
 	})
 
 	t.Run("abort delay timer set and stopped on finish", func(t *testing.T) {
-		runCtx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		runCtx, cancel := context.WithCancelCause(context.Background())
+		defer cancel(nil)
 
 		started := make(chan struct{})
 		release := make(chan struct{})
@@ -387,7 +401,7 @@ func TestRunStage(t *testing.T) {
 		go func() { done <- runStage(runCtx, cancel, 0, wDelayed, in, out) }()
 
 		<-started
-		cancel() // 触发 AfterFunc 回调, 设置 delayT
+		cancel(nil) // 触发 AfterFunc 回调, 设置 delayT
 		close(release)
 
 		err := <-done
@@ -395,8 +409,8 @@ func TestRunStage(t *testing.T) {
 	})
 
 	t.Run("abort delay timer fires and unblocks worker", func(t *testing.T) {
-		runCtx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		runCtx, cancel := context.WithCancelCause(context.Background())
+		defer cancel(nil)
 
 		pr, pw := io.Pipe()
 		defer pw.Close()
@@ -407,7 +421,7 @@ func TestRunStage(t *testing.T) {
 		go func() { done <- runStage(runCtx, cancel, 0, delayedDrainWorker{d: 50 * time.Millisecond}, in, out) }()
 
 		time.Sleep(20 * time.Millisecond)
-		cancel()
+		cancel(nil)
 
 		select {
 		case err := <-done:

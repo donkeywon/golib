@@ -51,6 +51,18 @@ func TestAsyncWrite(t *testing.T) {
 	assert.Equal(t, "async data", buf.String())
 }
 
+// 失败路径下 AsyncWrite 必须丢弃缓冲而不是 flush 给下游。
+func TestAsyncWriteDropsBufferOnFailure(t *testing.T) {
+	var dst bytes.Buffer
+	p := New().
+		From(strings.NewReader("hello world")).
+		Stage(copyThenFailWorker{}).
+		To(&dst, AsyncWrite())
+
+	require.Error(t, p.Run(t.Context()))
+	assert.Empty(t, dst.String(), "流水线失败时不得把 AsyncWriter 缓冲的尾巴 flush 给下游")
+}
+
 func TestTee(t *testing.T) {
 	t.Run("empty panics", func(t *testing.T) {
 		assert.PanicsWithValue(t, "empty tee", func() { Tee() })
@@ -84,11 +96,11 @@ func TestTee(t *testing.T) {
 		require.NotNil(t, wr)
 		_, _ = io.ReadAll(wr)
 
-		require.NoError(t, closeReader(wr, false))
+		require.NoError(t, closeReader(wr, nil))
 		assert.Equal(t, 1, f.n, "graceful 关闭必须 flush 副 writer")
 
 		f.n = 0
-		require.NoError(t, closeReader(wr, true))
+		require.NoError(t, closeReader(wr, errBoom))
 		assert.Zero(t, f.n, "force 关闭不得 flush")
 	})
 }
@@ -142,11 +154,11 @@ func TestMultiWrite(t *testing.T) {
 		require.NotNil(t, w)
 		_, _ = w.Write([]byte("x"))
 
-		require.NoError(t, closeWriter(w, false))
+		require.NoError(t, closeWriter(w, nil))
 		assert.Equal(t, 1, f.n)
 
 		f.n = 0
-		require.NoError(t, closeWriter(w, true))
+		require.NoError(t, closeWriter(w, errBoom))
 		assert.Zero(t, f.n)
 	})
 }

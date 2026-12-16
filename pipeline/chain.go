@@ -5,155 +5,95 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"slices"
 	"sync"
 
 	"github.com/donkeywon/golib/errs"
 	"github.com/donkeywon/golib/util/reflects"
 )
 
-type readerChain struct {
-	layers       []io.Reader // inner -> outer
-	skipAbortRaw bool
-
-	rawOnce   sync.Once
-	rawErr    error
-	closeOnce sync.Once
-	closeErr  error
+type chainLayer[T any] struct {
+	v    T
+	once sync.Once
+	err  error
 }
 
-func newReaderChain(raw io.Reader, wrappers []ReaderWrapFunc, zeroCopy bool) *readerChain {
+type ioChain[T any] struct {
+	layers       []chainLayer[T] // inner -> outer
+	closeFn      func(T, error) error
+	skipAbortRaw bool
+}
+
+func newIOChain[T any, W ~func(T) T](raw T, wrappers []W, zeroCopy bool, closeFn func(T, error) error) *ioChain[T] {
 	if reflects.IsNil(raw) {
-		return &readerChain{}
+		return &ioChain[T]{closeFn: closeFn}
 	}
-	layers := make([]io.Reader, 0, 1+len(wrappers))
-	layers = append(layers, raw)
+	layers := make([]chainLayer[T], 0, 1+len(wrappers))
+	layers = append(layers, chainLayer[T]{v: raw})
 	cur := raw
 	for _, wrap := range wrappers {
 		if wrap == nil {
 			continue
 		}
 		cur = wrap(cur)
-		layers = append(layers, cur)
+		layers = append(layers, chainLayer[T]{v: cur})
 	}
-	_, isOSFile := raw.(*os.File)
-	return &readerChain{
+	_, isOSFile := any(raw).(*os.File)
+	return &ioChain[T]{
 		layers:       layers,
+		closeFn:      closeFn,
 		skipAbortRaw: zeroCopy && len(layers) == 1 && isOSFile,
 	}
 }
 
-func (c *readerChain) reader() io.Reader {
+func (c *ioChain[T]) outer() T {
 	if len(c.layers) == 0 {
-		return nil
+		var zero T
+		return zero
 	}
-	return c.layers[len(c.layers)-1]
+	return c.layers[len(c.layers)-1].v
 }
 
-func (c *readerChain) closeRaw(force bool) error {
-	if len(c.layers) == 0 {
-		return nil
-	}
-	c.rawOnce.Do(func() {
-		c.rawErr = closeReader(c.layers[0], force)
+func (c *ioChain[T]) closeLayer(i int, cause error) error {
+	l := &c.layers[i]
+	l.once.Do(func() {
+		l.err = c.closeFn(l.v, cause)
 	})
-	return c.rawErr
+	return l.err
 }
 
-func (c *readerChain) abortAsync() {
+func (c *ioChain[T]) abortAsync(cause error) {
 	if len(c.layers) == 0 || c.skipAbortRaw {
 		return
 	}
-	go func() { _ = c.closeRaw(true) }()
-}
-
-func (c *readerChain) close(force bool) error {
-	if len(c.layers) == 0 {
-		return nil
+	if cause == nil {
+		cause = errAborted
 	}
-	c.closeOnce.Do(func() {
-		outer := c.layers[1:]
-		if force {
-			c.closeErr = errors.Join(c.closeRaw(true), closeReaders(outer, true))
-			return
+	go func() {
+		for i := range c.layers {
+			_ = c.closeLayer(i, cause)
 		}
-		rev := slices.Clone(outer)
-		slices.Reverse(rev)
-		c.closeErr = errors.Join(closeReaders(rev, false), c.closeRaw(false))
-	})
-	return c.closeErr
+	}()
 }
 
-type writerChain struct {
-	layers       []io.Writer // inner -> outer
-	skipAbortRaw bool
-
-	rawOnce   sync.Once
-	rawErr    error
-	closeOnce sync.Once
-	closeErr  error
-}
-
-func newWriterChain(raw io.Writer, wrappers []WriterWrapFunc, zeroCopy bool) *writerChain {
-	if reflects.IsNil(raw) {
-		return &writerChain{}
+func (c *ioChain[T]) close(cause error) error {
+	if len(c.layers) == 0 {
+		return nil
 	}
-	layers := make([]io.Writer, 0, 1+len(wrappers))
-	layers = append(layers, raw)
-	cur := raw
-	for _, wrap := range wrappers {
-		if wrap == nil {
-			continue
+	allErr := make([]error, 0, len(c.layers))
+	if cause != nil {
+		for i := range c.layers {
+			if err := c.closeLayer(i, cause); err != nil {
+				allErr = append(allErr, err)
+			}
 		}
-		cur = wrap(cur)
-		layers = append(layers, cur)
+		return errors.Join(allErr...)
 	}
-	_, isOSFile := raw.(*os.File)
-	return &writerChain{
-		layers:       layers,
-		skipAbortRaw: zeroCopy && len(layers) == 1 && isOSFile,
-	}
-}
-
-func (c *writerChain) writer() io.Writer {
-	if len(c.layers) == 0 {
-		return nil
-	}
-	return c.layers[len(c.layers)-1]
-}
-
-func (c *writerChain) closeRaw(force bool) error {
-	if len(c.layers) == 0 {
-		return nil
-	}
-	c.rawOnce.Do(func() {
-		c.rawErr = closeWriter(c.layers[0], force)
-	})
-	return c.rawErr
-}
-
-func (c *writerChain) abortAsync() {
-	if len(c.layers) == 0 || c.skipAbortRaw {
-		return
-	}
-	go func() { _ = c.closeRaw(true) }()
-}
-
-func (c *writerChain) close(force bool) error {
-	if len(c.layers) == 0 {
-		return nil
-	}
-	c.closeOnce.Do(func() {
-		outer := c.layers[1:]
-		if force {
-			c.closeErr = errors.Join(c.closeRaw(true), closeWriters(outer, true))
-			return
+	for i := len(c.layers) - 1; i >= 0; i-- {
+		if err := c.closeLayer(i, nil); err != nil {
+			allErr = append(allErr, err)
 		}
-		rev := slices.Clone(outer)
-		slices.Reverse(rev)
-		c.closeErr = errors.Join(closeWriters(rev, false), c.closeRaw(false))
-	})
-	return c.closeErr
+	}
+	return errors.Join(allErr...)
 }
 
 type flusher interface {
@@ -169,33 +109,35 @@ type closeWithError interface {
 	CloseWithError(error) error
 }
 
-func closeWriters(ws []io.Writer, force bool) error {
+var errAborted = errors.New("pipeline aborted")
+
+func closeWriters(ws []io.Writer, cause error) error {
 	if len(ws) == 0 {
 		return nil
 	}
 	allErr := make([]error, 0, len(ws))
 	for _, w := range ws {
-		if err := closeWriter(w, force); err != nil {
+		if err := closeWriter(w, cause); err != nil {
 			allErr = append(allErr, err)
 		}
 	}
 	return errors.Join(allErr...)
 }
 
-func closeReaders(rs []io.Reader, force bool) error {
+func closeReaders(rs []io.Reader, cause error) error {
 	if len(rs) == 0 {
 		return nil
 	}
 	allErr := make([]error, 0, len(rs))
 	for _, r := range rs {
-		if err := closeReader(r, force); err != nil {
+		if err := closeReader(r, cause); err != nil {
 			allErr = append(allErr, err)
 		}
 	}
 	return errors.Join(allErr...)
 }
 
-func closeWriter(w io.Writer, force bool) (err error) {
+func closeWriter(w io.Writer, cause error) (err error) {
 	if reflects.IsNil(w) {
 		return nil
 	}
@@ -207,11 +149,11 @@ func closeWriter(w io.Writer, force bool) (err error) {
 
 	switch c := w.(type) {
 	case sideCloser:
-		return c.closeSides(force)
+		return c.closeSides(cause)
 	case closeWithError:
 		var e error
-		if force {
-			e = c.CloseWithError(io.ErrClosedPipe)
+		if cause != nil {
+			e = c.CloseWithError(cause)
 		} else {
 			e = c.Close()
 		}
@@ -223,20 +165,20 @@ func closeWriter(w io.Writer, force bool) (err error) {
 			err = errs.Wrapf(e, "close writer failed: %T", w)
 		}
 	case flusher:
-		if !force {
+		if cause == nil {
 			if e := c.Flush(); e != nil {
 				err = errs.Wrapf(e, "flush writer failed: %T", w)
 			}
 		}
 	case flusherNoErr:
-		if !force {
+		if cause == nil {
 			c.Flush()
 		}
 	}
 	return err
 }
 
-func closeReader(r io.Reader, force bool) (err error) {
+func closeReader(r io.Reader, cause error) (err error) {
 	if reflects.IsNil(r) {
 		return nil
 	}
@@ -248,7 +190,17 @@ func closeReader(r io.Reader, force bool) (err error) {
 
 	switch c := r.(type) {
 	case sideCloser:
-		return c.closeSides(force)
+		return c.closeSides(cause)
+	case closeWithError:
+		var e error
+		if cause != nil {
+			e = c.CloseWithError(cause)
+		} else {
+			e = c.Close()
+		}
+		if e != nil {
+			err = errs.Wrapf(e, "close reader failed: %T", r)
+		}
 	case io.Closer:
 		if e := c.Close(); e != nil {
 			err = errs.Wrapf(e, "close reader failed: %T", r)

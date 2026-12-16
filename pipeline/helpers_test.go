@@ -10,12 +10,21 @@ import (
 
 var errBoom = errors.New("boom")
 
+// ioChain 现在是泛型, 这里给测试留名字更直白的薄封装。
+func newReaderChain(r io.Reader, wrappers []ReaderWrapFunc, zeroCopy bool) *ioChain[io.Reader] {
+	return newIOChain(r, wrappers, zeroCopy, closeReader)
+}
+
+func newWriterChain(w io.Writer, wrappers []WriterWrapFunc, zeroCopy bool) *ioChain[io.Writer] {
+	return newIOChain(w, wrappers, zeroCopy, closeWriter)
+}
+
 // 以下替身被本包的其它 _test.go 使用; 这里引用一次, 让单文件 unused 分析器能
 // 识别到跨文件使用 (Go 编译器本身会跨文件解析, 此块仅为分析器提供索引)。
 var _ = []any{
 	&failingCloser{}, &panickingCloser{}, newBlockingCloser(nil), &countCloser{},
-	&flusherErr{}, &flusherNoErrT{}, &closerWriterT{}, &closerReaderT{},
-	noopWorker{}, failWorker{}, panicWorker{}, ctxWaitWorker{}, gatedWorker{},
+	&flusherErr{}, &flusherNoErrT{}, &closerWriterT{}, &closerReaderT{}, &closeWithErrorT{},
+	noopWorker{}, failWorker{}, panicWorker{}, ctxWaitWorker{}, gatedWorker{}, copyThenFailWorker{},
 	delayedDrainWorker{}, zcWorker{}, zcWaitWorker{}, copyWorkerT{},
 	errBoom,
 }
@@ -81,6 +90,19 @@ type flusherNoErrT struct{ n int }
 func (f *flusherNoErrT) Write(p []byte) (int, error) { return len(p), nil }
 func (f *flusherNoErrT) Flush()                      { f.n++ }
 
+// closeWithErrorT 实现"带原因关闭"协议: force 时必须走 CloseWithError 而不是 Close。
+type closeWithErrorT struct {
+	closed  bool
+	aborted bool
+	cause   error
+	err     error
+}
+
+func (c *closeWithErrorT) Read([]byte) (int, error)     { return 0, io.EOF }
+func (c *closeWithErrorT) Write(p []byte) (int, error)  { return len(p), nil }
+func (c *closeWithErrorT) Close() error                 { c.closed = true; return c.err }
+func (c *closeWithErrorT) CloseWithError(e error) error { c.aborted = true; c.cause = e; return c.err }
+
 type closerWriterT struct {
 	err    error
 	closed bool
@@ -102,6 +124,14 @@ func (r *closerReaderT) Close() error             { r.closed = true; return r.er
 type noopWorker struct{}
 
 func (noopWorker) Run(context.Context, io.Reader, io.Writer) error { return nil }
+
+// copyThenFailWorker 先把输入全部写进下游, 再返回错误。
+type copyThenFailWorker struct{}
+
+func (copyThenFailWorker) Run(_ context.Context, r io.Reader, w io.Writer) error {
+	_, _ = io.Copy(w, r)
+	return errBoom
+}
 
 type failWorker struct{ err error }
 

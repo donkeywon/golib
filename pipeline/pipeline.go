@@ -63,8 +63,10 @@ func (p *Pipeline) Run(ctx context.Context) error {
 	if len(p.stages) == 0 {
 		panic("no stages")
 	}
-	if err := ctx.Err(); err != nil {
-		if closeErr := closeSetupOnErr(nil, p.src, p.dst); closeErr != nil {
+	err := ctx.Err()
+	if err != nil {
+		closeErr := closeSetupOnErr(nil, p.src, p.dst, err)
+		if closeErr != nil {
 			return errors.Join(err, errs.Wrap(closeErr, "close failed"))
 		}
 		return err
@@ -81,7 +83,8 @@ func (p *Pipeline) Run(ctx context.Context) error {
 		if useOSPipe(&p.stages[i], &p.stages[i+1]) {
 			pr, pw, err := createOSPipe()
 			if err != nil {
-				if closeErr := closeSetupOnErr(osPipes, p.src, p.dst); closeErr != nil {
+				closeErr := closeSetupOnErr(osPipes, p.src, p.dst, err)
+				if closeErr != nil {
 					return errors.Join(errs.Wrap(err, "create os pipe failed"), errs.Wrap(closeErr, "close failed"))
 				}
 				return errs.Wrap(err, "create os pipe failed")
@@ -94,8 +97,8 @@ func (p *Pipeline) Run(ctx context.Context) error {
 		}
 	}
 
-	inChains := make([]*readerChain, n)
-	outChains := make([]*writerChain, n)
+	inChains := make([]*ioChain[io.Reader], n)
+	outChains := make([]*ioChain[io.Writer], n)
 	for i := range n {
 		rWraps := p.stages[i].rWrappers
 		if i == 0 && len(p.srcWrappers) > 0 {
@@ -106,12 +109,12 @@ func (p *Pipeline) Run(ctx context.Context) error {
 			wWraps = slices.Concat(p.dstWrappers, wWraps)
 		}
 		zc := isZeroCopy(p.stages[i].worker)
-		inChains[i] = newReaderChain(inRaw[i], rWraps, zc)
-		outChains[i] = newWriterChain(outRaw[i], wWraps, zc)
+		inChains[i] = newIOChain(inRaw[i], rWraps, zc, closeReader)
+		outChains[i] = newIOChain(outRaw[i], wWraps, zc, closeWriter)
 	}
 
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	runCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 
 	allErr := make([]error, n)
 	var wg sync.WaitGroup
@@ -124,7 +127,7 @@ func (p *Pipeline) Run(ctx context.Context) error {
 	return errors.Join(allErr...)
 }
 
-func runStage(runCtx context.Context, cancel context.CancelFunc, idx int, w Worker, in *readerChain, out *writerChain) error {
+func runStage(runCtx context.Context, cancel context.CancelCauseFunc, idx int, w Worker, in *ioChain[io.Reader], out *ioChain[io.Writer]) error {
 	var (
 		mu       sync.Mutex
 		finished bool
@@ -139,8 +142,9 @@ func runStage(runCtx context.Context, cancel context.CancelFunc, idx int, w Work
 		}
 		aborted = true
 		mu.Unlock()
-		in.abortAsync()
-		out.abortAsync()
+		cause := context.Cause(runCtx)
+		in.abortAsync(cause)
+		out.abortAsync(cause)
 	}
 
 	stopAfter := context.AfterFunc(runCtx, func() {
@@ -179,28 +183,36 @@ func runStage(runCtx context.Context, cancel context.CancelFunc, idx int, w Work
 				runErr = errs.PanicToErrWithMsg(p, fmt.Sprintf("panic on run worker: %T(%d)", w, idx))
 			}
 		}()
-		runErr = w.Run(runCtx, in.reader(), out.writer())
+		runErr = w.Run(runCtx, in.outer(), out.outer())
 	}()
 
 	if runErr != nil || runCtx.Err() != nil {
-		cancel()
 		finishGuard()
 		if runErr == nil {
 			runErr = runCtx.Err()
 		} else if !panicked {
 			runErr = errs.Wrapf(runErr, "pipeline worker failed: %T(%d)", w, idx)
 		}
-		if closeErr := errors.Join(in.close(true), out.close(true)); closeErr != nil {
+		cancel(runErr)
+		closeCause := context.Cause(runCtx)
+		if closeCause == nil {
+			closeCause = runErr
+		}
+		if closeErr := errors.Join(in.close(closeCause), out.close(closeCause)); closeErr != nil {
 			return errors.Join(runErr, errs.Wrap(closeErr, "close failed"))
 		}
 		return runErr
 	}
 
-	inErr := in.close(false)
+	inErr := in.close(nil)
 	if inErr != nil || runCtx.Err() != nil {
-		cancel()
 		finishGuard()
-		outErr := out.close(true)
+		cause := inErr
+		if cause == nil {
+			cause = context.Cause(runCtx)
+		}
+		cancel(cause)
+		outErr := out.close(cause)
 		closeErr := errors.Join(inErr, outErr)
 		if inErr == nil && runCtx.Err() != nil {
 			if closeErr != nil {
@@ -211,10 +223,10 @@ func runStage(runCtx context.Context, cancel context.CancelFunc, idx int, w Work
 		return errs.Wrap(closeErr, "close failed")
 	}
 
-	outErr := out.close(false)
+	outErr := out.close(nil)
 	wasAborted := finishGuard()
 	if outErr != nil {
-		cancel()
+		cancel(outErr)
 		return errs.Wrap(outErr, "close failed")
 	}
 	if wasAborted || runCtx.Err() != nil {
@@ -237,17 +249,20 @@ func useOSPipe(upstream, downstream *stage) bool {
 	return upZC || downZC
 }
 
-func closeSetupOnErr(osPipes []io.Closer, src io.Reader, dst io.Writer) error {
+func closeSetupOnErr(osPipes []io.Closer, src io.Reader, dst io.Writer, cause error) error {
 	allErr := make([]error, 0, len(osPipes)+2)
 	for _, c := range osPipes {
-		if err := c.Close(); err != nil {
+		err := c.Close()
+		if err != nil {
 			allErr = append(allErr, err)
 		}
 	}
-	if err := closeReader(src, true); err != nil {
+	err := closeReader(src, cause)
+	if err != nil {
 		allErr = append(allErr, err)
 	}
-	if err := closeWriter(dst, true); err != nil {
+	err = closeWriter(dst, cause)
+	if err != nil {
 		allErr = append(allErr, err)
 	}
 	return errors.Join(allErr...)

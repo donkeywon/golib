@@ -78,17 +78,17 @@ func TestNewReaderChain(t *testing.T) {
 			c := newReaderChain(tc.raw, tc.wrappers, tc.zeroCopy)
 			if tc.wantNil {
 				assert.Empty(t, c.layers)
-				assert.Nil(t, c.reader())
+				assert.Nil(t, c.outer())
 				return
 			}
 			require.NotEmpty(t, c.layers)
 			assert.Equal(t, tc.wantSkip, c.skipAbortRaw)
 			if tc.wantTop != "" {
 				if tc.wantTop == "bufio" {
-					_, ok := c.reader().(*bufio.Reader)
+					_, ok := c.outer().(*bufio.Reader)
 					assert.True(t, ok)
 				} else {
-					assert.Equal(t, tc.wantTop, readAllT(t, c.reader()))
+					assert.Equal(t, tc.wantTop, readAllT(t, c.outer()))
 				}
 			}
 		})
@@ -128,24 +128,22 @@ func TestNewWriterChain(t *testing.T) {
 			c := newWriterChain(tc.raw, tc.wrappers, tc.zeroCopy)
 			if tc.wantNil {
 				assert.Empty(t, c.layers)
-				assert.Nil(t, c.writer())
+				assert.Nil(t, c.outer())
 				return
 			}
 			require.NotEmpty(t, c.layers)
 			assert.Equal(t, tc.wantSkip, c.skipAbortRaw)
-			assert.NotNil(t, c.writer())
+			assert.NotNil(t, c.outer())
 		})
 	}
 	t.Run("empty chains are no-ops", func(t *testing.T) {
 		rc := newReaderChain(nil, nil, false)
 		wc := newWriterChain(nil, nil, false)
 
-		require.NoError(t, rc.closeRaw(false))
-		require.NoError(t, rc.close(false))
-		require.NoError(t, wc.closeRaw(false))
-		require.NoError(t, wc.close(false))
-		rc.abortAsync()
-		wc.abortAsync()
+		require.NoError(t, rc.close(nil))
+		require.NoError(t, wc.close(nil))
+		rc.abortAsync(nil)
+		wc.abortAsync(nil)
 	})
 
 	t.Run("writer nil wrapper skipped", func(t *testing.T) {
@@ -154,7 +152,7 @@ func TestNewWriterChain(t *testing.T) {
 	})
 
 	t.Run("close os pipe with error", func(t *testing.T) {
-		err := closeSetupOnErr([]io.Closer{&failingCloser{err: errBoom}}, nil, nil)
+		err := closeSetupOnErr([]io.Closer{&failingCloser{err: errBoom}}, nil, nil, errBoom)
 		require.Error(t, err)
 	})
 }
@@ -168,11 +166,11 @@ func TestReaderChainAbort(t *testing.T) {
 		c := newReaderChain(pr, nil, true)
 		require.True(t, c.skipAbortRaw)
 
-		c.abortAsync()
+		c.abortAsync(nil)
 		// 未被关闭: 写入并读回仍成功
 		go func() { _, _ = pw.Write([]byte("x")) }()
 		buf := make([]byte, 1)
-		_, err = io.ReadFull(c.reader(), buf)
+		_, err = io.ReadFull(c.outer(), buf)
 		require.NoError(t, err)
 		assert.Equal(t, "x", string(buf))
 	})
@@ -187,7 +185,7 @@ func TestReaderChainAbort(t *testing.T) {
 			_, err := pr.Read(buf)
 			unblocked <- err
 		}()
-		c.abortAsync()
+		c.abortAsync(nil)
 
 		err := <-unblocked
 		require.Error(t, err, "abort 后阻塞读必须被解开")
@@ -206,7 +204,7 @@ func TestWriterChainAbort(t *testing.T) {
 			_, err := pw.Write(make([]byte, 1))
 			unblocked <- err
 		}()
-		c.abortAsync()
+		c.abortAsync(nil)
 
 		err := <-unblocked
 		require.Error(t, err, "abort 后阻塞写必须被解开")
@@ -218,8 +216,8 @@ func TestChainCloseOnce(t *testing.T) {
 		cc := &countCloser{}
 		c := newReaderChain(cc, nil, false)
 
-		require.NoError(t, c.close(false))
-		require.NoError(t, c.close(true))
+		require.NoError(t, c.close(nil))
+		require.NoError(t, c.close(errBoom))
 		assert.Equal(t, 1, cc.n, "closeOnce 必须保证只关一次")
 	})
 
@@ -227,8 +225,8 @@ func TestChainCloseOnce(t *testing.T) {
 		cc := &countCloser{}
 		c := newWriterChain(cc, nil, false)
 
-		require.NoError(t, c.close(false))
-		require.NoError(t, c.close(true))
+		require.NoError(t, c.close(nil))
+		require.NoError(t, c.close(errBoom))
 		assert.Equal(t, 1, cc.n)
 	})
 }
@@ -239,7 +237,7 @@ func TestChainCloseOrderAndErrors(t *testing.T) {
 		raw := &countCloser{}
 		c := newReaderChain(raw, []ReaderWrapFunc{func(r io.Reader) io.Reader { return outer }}, false)
 
-		require.NoError(t, c.close(false))
+		require.NoError(t, c.close(nil))
 		assert.True(t, outer.closed)
 		assert.Equal(t, 1, raw.n)
 	})
@@ -247,7 +245,7 @@ func TestChainCloseOrderAndErrors(t *testing.T) {
 	t.Run("reader raw close error surfaced", func(t *testing.T) {
 		cc := &countCloser{err: errBoom}
 		c := newReaderChain(cc, nil, false)
-		err := c.close(false)
+		err := c.close(nil)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "close reader failed")
 	})
@@ -257,7 +255,7 @@ func TestChainCloseOrderAndErrors(t *testing.T) {
 		cc := &countCloser{}
 		c := newWriterChain(cc, []WriterWrapFunc{func(w io.Writer) io.Writer { return f }}, false)
 
-		require.NoError(t, c.close(false))
+		require.NoError(t, c.close(nil))
 		assert.Equal(t, 1, f.n)
 		assert.Equal(t, 1, cc.n)
 	})
@@ -267,7 +265,7 @@ func TestChainCloseOrderAndErrors(t *testing.T) {
 		cc := &countCloser{}
 		c := newWriterChain(cc, []WriterWrapFunc{func(w io.Writer) io.Writer { return f }}, false)
 
-		require.NoError(t, c.close(true))
+		require.NoError(t, c.close(errBoom))
 		assert.Zero(t, f.n, "force 关闭不得 flush")
 		assert.Equal(t, 1, cc.n)
 	})
@@ -275,27 +273,27 @@ func TestChainCloseOrderAndErrors(t *testing.T) {
 
 func TestCloseWriters(t *testing.T) {
 	t.Run("empty", func(t *testing.T) {
-		require.NoError(t, closeWriters(nil, false))
-		require.NoError(t, closeWriters(nil, true))
+		require.NoError(t, closeWriters(nil, nil))
+		require.NoError(t, closeWriters(nil, errBoom))
 	})
 
 	t.Run("collects all errors", func(t *testing.T) {
 		err := closeWriters([]io.Writer{
 			&failingCloser{err: errBoom},
 			&failingCloser{err: nil},
-		}, false)
+		}, nil)
 		require.Error(t, err)
 	})
 }
 
 func TestCloseReaders(t *testing.T) {
 	t.Run("empty", func(t *testing.T) {
-		require.NoError(t, closeReaders(nil, false))
-		require.NoError(t, closeReaders(nil, true))
+		require.NoError(t, closeReaders(nil, nil))
+		require.NoError(t, closeReaders(nil, errBoom))
 	})
 
 	t.Run("collects errors", func(t *testing.T) {
-		err := closeReaders([]io.Reader{&failingCloser{err: errBoom}}, false)
+		err := closeReaders([]io.Reader{&failingCloser{err: errBoom}}, nil)
 		require.Error(t, err)
 	})
 }
@@ -304,7 +302,7 @@ func TestCloseWriter(t *testing.T) {
 	tests := []struct {
 		name      string
 		w         io.Writer
-		force     bool
+		cause     error
 		wantErr   bool
 		wantPanic bool
 		check     func(t *testing.T, w io.Writer)
@@ -313,25 +311,45 @@ func TestCloseWriter(t *testing.T) {
 		{name: "typed nil", w: (*closerWriterT)(nil)},
 		{name: "flusher ok", w: &flusherErr{}, check: func(t *testing.T, w io.Writer) { assert.Equal(t, 1, w.(*flusherErr).n) }},
 		{name: "flusher error", w: &flusherErr{err: errBoom}, wantErr: true},
-		{name: "flusher force skips flush", w: &flusherErr{}, force: true, check: func(t *testing.T, w io.Writer) { assert.Zero(t, w.(*flusherErr).n) }},
+		{name: "flusher force skips flush", w: &flusherErr{}, cause: errBoom, check: func(t *testing.T, w io.Writer) { assert.Zero(t, w.(*flusherErr).n) }},
 		{name: "flusher noerr ok", w: &flusherNoErrT{}, check: func(t *testing.T, w io.Writer) { assert.Equal(t, 1, w.(*flusherNoErrT).n) }},
-		{name: "flusher noerr force skips", w: &flusherNoErrT{}, force: true, check: func(t *testing.T, w io.Writer) { assert.Zero(t, w.(*flusherNoErrT).n) }},
+		{name: "flusher noerr force skips", w: &flusherNoErrT{}, cause: errBoom, check: func(t *testing.T, w io.Writer) { assert.Zero(t, w.(*flusherNoErrT).n) }},
 		{name: "closer ok", w: &closerWriterT{}, check: func(t *testing.T, w io.Writer) { assert.True(t, w.(*closerWriterT).closed) }},
 		{name: "closer error", w: &closerWriterT{err: errBoom}, wantErr: true},
 		{name: "closer panic recovered", w: &panickingCloser{}, wantErr: true},
+		{
+			name: "closeWithError graceful closes",
+			w:    &closeWithErrorT{},
+			check: func(t *testing.T, w io.Writer) {
+				assert.True(t, w.(*closeWithErrorT).closed)
+				assert.False(t, w.(*closeWithErrorT).aborted)
+			},
+		},
+		{
+			name:  "closeWithError force aborts with cause",
+			w:     &closeWithErrorT{},
+			cause: errBoom,
+			check: func(t *testing.T, w io.Writer) {
+				cwe := w.(*closeWithErrorT)
+				assert.True(t, cwe.aborted, "force 必须走 CloseWithError 而不是 Close")
+				assert.False(t, cwe.closed)
+				assert.ErrorIs(t, cwe.cause, errBoom, "必须把真实 cause 传下去")
+			},
+		},
+		{name: "closeWithError error surfaced", w: &closeWithErrorT{err: errBoom}, cause: errBoom, wantErr: true},
 		{
 			name: "pipe writer force",
 			w: func() io.Writer {
 				_, pw := io.Pipe()
 				return pw
 			}(),
-			force: true,
+			cause: errBoom,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := closeWriter(tc.w, tc.force)
+			err := closeWriter(tc.w, tc.cause)
 			if tc.wantErr {
 				require.Error(t, err)
 			} else {
@@ -348,6 +366,7 @@ func TestCloseReader(t *testing.T) {
 	tests := []struct {
 		name    string
 		r       io.Reader
+		cause   error
 		wantErr bool
 		check   func(t *testing.T, r io.Reader)
 	}{
@@ -357,11 +376,31 @@ func TestCloseReader(t *testing.T) {
 		{name: "closer ok", r: &closerReaderT{}, check: func(t *testing.T, r io.Reader) { assert.True(t, r.(*closerReaderT).closed) }},
 		{name: "closer error", r: &closerReaderT{err: errBoom}, wantErr: true},
 		{name: "closer panic recovered", r: &panickingCloser{}, wantErr: true},
+		{
+			name: "closeWithError graceful closes",
+			r:    &closeWithErrorT{},
+			check: func(t *testing.T, r io.Reader) {
+				assert.True(t, r.(*closeWithErrorT).closed)
+				assert.False(t, r.(*closeWithErrorT).aborted)
+			},
+		},
+		{
+			name:  "closeWithError force aborts with cause",
+			r:     &closeWithErrorT{},
+			cause: errBoom,
+			check: func(t *testing.T, r io.Reader) {
+				cwe := r.(*closeWithErrorT)
+				assert.True(t, cwe.aborted, "force 必须走 CloseWithError")
+				assert.False(t, cwe.closed)
+				assert.ErrorIs(t, cwe.cause, errBoom)
+			},
+		},
+		{name: "closeWithError error surfaced", r: &closeWithErrorT{err: errBoom}, cause: errBoom, wantErr: true},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := closeReader(tc.r, false)
+			err := closeReader(tc.r, tc.cause)
 			if tc.wantErr {
 				require.Error(t, err)
 				return

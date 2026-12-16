@@ -28,7 +28,7 @@ func WrapWriter(wrappers ...WriterWrapFunc) StageOption {
 }
 
 type sideCloser interface {
-	closeSides(force bool) error
+	closeSides(cause error) error
 }
 
 type teeReaderWrapper struct {
@@ -40,8 +40,8 @@ func (t *teeReaderWrapper) Read(p []byte) (int, error) {
 	return t.tr.Read(p)
 }
 
-func (t *teeReaderWrapper) closeSides(force bool) error {
-	return closeWriters(t.sides, force)
+func (t *teeReaderWrapper) closeSides(cause error) error {
+	return closeWriters(t.sides, cause)
 }
 
 type multiWriteWrapper struct {
@@ -57,8 +57,8 @@ func (m *multiWriteWrapper) WriteString(s string) (int, error) {
 	return io.WriteString(m.mw, s)
 }
 
-func (m *multiWriteWrapper) closeSides(force bool) error {
-	return closeWriters(m.sides, force)
+func (m *multiWriteWrapper) closeSides(cause error) error {
+	return closeWriters(m.sides, cause)
 }
 
 func BufRead(size int) ReaderWrapFunc {
