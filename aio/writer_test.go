@@ -439,9 +439,13 @@ func TestAsyncWriter_Close(t *testing.T) {
 				require.Equal(t, tt.wantSink, string(rs.bytes()))
 			}
 
-			// Close twice: the second call must not re-run the shutdown path and
-			// therefore reports nil.
-			require.NoError(t, w.Close())
+			// Close 幂等: 第二次不重跑关闭流程, 且返回与第一次相同的结果
+			err = w.Close()
+			if tt.wantErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tt.wantErr)
+			}
 		})
 	}
 }
@@ -731,4 +735,46 @@ func TestOptions(t *testing.T) {
 			require.Equal(t, tt.want, w.opt)
 		})
 	}
+}
+
+// CloseWithError 用于 pipeline 失败时的强制关闭: 丢弃缓冲, 不得 flush 给下游。
+func TestAsyncWriterCloseWithError(t *testing.T) {
+	t.Run("drops buffered tail", func(t *testing.T) {
+		var dst bytes.Buffer
+		w := NewAsyncWriter(&dst, BufSize(1024), QueueSize(4))
+
+		_, err := w.Write([]byte("hello"))
+		require.NoError(t, err)
+
+		require.NoError(t, w.CloseWithError(errors.New("pipeline failed")))
+		require.Empty(t, dst.String(), "CloseWithError 不得把缓冲 flush 给下游")
+	})
+
+	t.Run("nil error behaves like Close", func(t *testing.T) {
+		var dst bytes.Buffer
+		w := NewAsyncWriter(&dst, BufSize(1024), QueueSize(4))
+
+		_, err := w.Write([]byte("hello"))
+		require.NoError(t, err)
+
+		require.NoError(t, w.CloseWithError(nil))
+		require.Equal(t, "hello", dst.String(), "err 为 nil 时等价于 Close, 必须 flush")
+	})
+
+	t.Run("rejects further writes", func(t *testing.T) {
+		var dst bytes.Buffer
+		w := NewAsyncWriter(&dst, BufSize(1024), QueueSize(4))
+
+		require.NoError(t, w.CloseWithError(errors.New("boom")))
+
+		_, err := w.Write([]byte("x"))
+		require.Error(t, err)
+	})
+}
+
+func TestNewAsyncWriterNilWriter(t *testing.T) {
+	require.PanicsWithValue(t, "nil writer", func() { NewAsyncWriter(nil) })
+
+	var typedNil *bytes.Buffer
+	require.PanicsWithValue(t, "nil writer", func() { NewAsyncWriter(typedNil) })
 }

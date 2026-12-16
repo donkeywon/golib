@@ -3,9 +3,11 @@ package aio
 import (
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/donkeywon/golib/errs"
+	"github.com/donkeywon/golib/util/reflects"
 )
 
 type AsyncWriter struct {
@@ -23,10 +25,15 @@ type AsyncWriter struct {
 	started       bool
 	deadlineTimer *time.Timer
 
+	aborted   atomic.Bool
 	closeOnce sync.Once
+	closeErr  error
 }
 
 func NewAsyncWriter(w io.Writer, opts ...Option) *AsyncWriter {
+	if reflects.IsNil(w) {
+		panic("nil writer")
+	}
 	aw := &AsyncWriter{
 		w:              w,
 		opt:            newOption(),
@@ -127,9 +134,27 @@ func (w *AsyncWriter) isClosed() bool {
 	}
 }
 
+var _ interface {
+	io.Closer
+	CloseWithError(error) error
+} = (*AsyncWriter)(nil)
+
 func (w *AsyncWriter) Close() error {
-	var err error
+	return w.close(false)
+}
+
+func (w *AsyncWriter) CloseWithError(err error) error {
+	if err == nil {
+		return w.Close()
+	}
+	return w.close(true)
+}
+
+func (w *AsyncWriter) close(abort bool) error {
 	w.closeOnce.Do(func() {
+		if abort {
+			w.aborted.Store(true)
+		}
 		close(w.closedCh)
 
 		w.mu.Lock()
@@ -141,7 +166,7 @@ func (w *AsyncWriter) Close() error {
 		started := w.started
 		w.mu.Unlock()
 
-		if started && len(buf) > 0 && !w.asyncWriteErr.Has() {
+		if !abort && started && len(buf) > 0 && !w.asyncWriteErr.Has() {
 			w.queue <- buf
 		}
 		close(w.queue)
@@ -150,9 +175,14 @@ func (w *AsyncWriter) Close() error {
 			<-w.asyncWriteDone
 		}
 
-		err = w.asyncWriteErr.LoadOnce()
+		if !abort {
+			w.closeErr = w.asyncWriteErr.LoadOnce()
+		}
 	})
-	return err
+	if abort {
+		return nil
+	}
+	return w.closeErr
 }
 
 func (w *AsyncWriter) startAsyncOnceLocked() {
@@ -171,7 +201,7 @@ func (w *AsyncWriter) asyncWrite() {
 	defer close(w.asyncWriteDone)
 
 	for buf := range w.queue {
-		if w.asyncWriteErr.Has() {
+		if w.aborted.Load() || w.asyncWriteErr.Has() {
 			w.recycleBuf(buf)
 			continue
 		}
