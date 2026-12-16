@@ -85,6 +85,7 @@ func RespYAML(w http.ResponseWriter, statusCode int, data any, headersKV ...stri
 }
 
 func RespEncoder(w http.ResponseWriter, statusCode int, data any, mime string, encode func(io.Writer, any) error, headersKV ...string) {
+	setHeaders(w, headersKV...)
 	setContentTypeHeader(w, mime)
 	if data == nil {
 		RespBytes(w, statusCode, nil, headersKV...)
@@ -96,7 +97,6 @@ func RespEncoder(w http.ResponseWriter, statusCode int, data any, mime string, e
 		panic(errs.Wrap(err, "encode http response data failed"))
 	}
 
-	setHeaders(w, headersKV...)
 	w.WriteHeader(statusCode)
 	_, err := w.Write(buf.Bytes())
 	if err != nil {
@@ -105,6 +105,9 @@ func RespEncoder(w http.ResponseWriter, statusCode int, data any, mime string, e
 }
 
 func setHeaders(w http.ResponseWriter, headersKV ...string) {
+	if len(headersKV)%2 == 1 {
+		panic("odd header kvs")
+	}
 	for i := 1; i < len(headersKV); i += 2 {
 		w.Header().Add(headersKV[i-1], headersKV[i])
 	}
