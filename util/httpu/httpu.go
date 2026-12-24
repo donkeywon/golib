@@ -122,17 +122,24 @@ func setContentTypeHeader(w http.ResponseWriter, t string) {
 }
 
 func ReqToJSON(r *http.Request, obj any, opt ...json.Options) error {
-	if r.Body == nil {
+	if r.Body == nil || r.Body == http.NoBody {
 		return nil
 	}
 	br := bufio.NewReader(r.Body)
-	if _, err := br.Peek(1); errors.Is(err, io.EOF) {
-		return nil
+	_, err := br.Peek(1)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
 	}
 	return jsons.UnmarshalRead(br, obj, opt...)
 }
 
 func ReqToXML(r *http.Request, obj any) error {
+	if r.Body == nil || r.Body == http.NoBody {
+		return nil
+	}
 	err := xml.NewDecoder(r.Body).Decode(obj)
 	if errors.Is(err, io.EOF) {
 		return nil
@@ -141,6 +148,9 @@ func ReqToXML(r *http.Request, obj any) error {
 }
 
 func ReqToYAML(r *http.Request, obj any) error {
+	if r.Body == nil || r.Body == http.NoBody {
+		return nil
+	}
 	err := yaml.NewDecoder(r.Body).Decode(obj)
 	if errors.Is(err, io.EOF) {
 		return nil
