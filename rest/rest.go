@@ -14,13 +14,13 @@ const (
 )
 
 type Response[D any] struct {
-	Code Code   `json:"code"`
+	Code Code   `json:"code,omitzero"`
 	Msg  string `json:"msg,omitzero"`
 	Data D      `json:"data"`
 }
 
 type respNoData struct {
-	Code Code   `json:"code"`
+	Code Code   `json:"code,omitzero"`
 	Msg  string `json:"msg,omitzero"`
 }
 
